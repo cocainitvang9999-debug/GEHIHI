@@ -323,15 +323,15 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
           if (!btn || btn.closest('[contenteditable="true"]')) return false;
           var r = btn.getBoundingClientRect();
           if (r.width <= 0 || r.height <= 0 || r.width > 72 || r.height > 72) return false;
-          if (r.top < window.innerHeight - 240 || r.left > window.innerWidth * 0.45) return false;
+          if (r.top < window.innerHeight - 115 || r.left > window.innerWidth * 0.45) return false;
           var label = (
             (btn.getAttribute('aria-label') || '') + ' ' +
             (btn.getAttribute('mattooltip') || '') + ' ' +
             (btn.getAttribute('data-tooltip') || '') + ' ' +
             (btn.getAttribute('title') || '')
           ).toLowerCase();
-          if (/(model|voice|mic|send|hydrogen|gemini)/.test(label)) return false;
-          if (/(add|upload|file|attach|thêm|tải|đính kèm)/.test(label)) return true;
+          if (/(remove|delete|close|cancel|clear|xóa|đóng|hủy|edit|sketch|preview|model|voice|mic|send|hydrogen|gemini)/.test(label)) return false;
+          if (/(add|upload|attach|thêm|tải lên|đính kèm)/.test(label)) return true;
           var txt = (btn.innerText || btn.textContent || '').trim().toLowerCase();
           return txt === '+' || txt === 'add';
         }
@@ -716,7 +716,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             self?.isPastingImage = true
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self, let jpegData = self.prepareJPEGData(from: image, maxDimension: 1600, maxBytes: 280_000) else {
+            guard let self = self, let jpegData = self.prepareJPEGData(from: image, maxDimension: 1920, maxBytes: 480_000) else {
                 DispatchQueue.main.async { self?.isPastingImage = false }
                 return
             }
@@ -791,7 +791,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     private func prepareJPEGData(from image: UIImage, maxDimension: CGFloat, maxBytes: Int) -> Data? {
         guard let img = renderImage(image, maxDimension: maxDimension) else { return nil }
         var bestData: Data?
-        for q in [CGFloat(0.82), CGFloat(0.76), CGFloat(0.70)] {
+        for q in [CGFloat(0.86), CGFloat(0.80), CGFloat(0.74)] {
             if let d = img.jpegData(compressionQuality: q) {
                 bestData = d
                 if d.count <= maxBytes {
@@ -799,7 +799,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
                 }
             }
         }
-        if let fallbackImg = renderImage(image, maxDimension: 1280),
+        if let fallbackImg = renderImage(image, maxDimension: 1600),
            let fallbackData = fallbackImg.jpegData(compressionQuality: 0.78) {
             return fallbackData
         }
