@@ -716,7 +716,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             self?.isPastingImage = true
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self, let jpegData = self.prepareJPEGData(from: image, maxDimension: 2048, quality: 0.90) else {
+            guard let self = self, let jpegData = self.prepareJPEGData(from: image, maxDimension: 1600, maxBytes: 280_000) else {
                 DispatchQueue.main.async { self?.isPastingImage = false }
                 return
             }
@@ -772,7 +772,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         present(picker, animated: true)
     }
 
-    private func prepareJPEGData(from image: UIImage, maxDimension: CGFloat, quality: CGFloat) -> Data? {
+    private func renderImage(_ image: UIImage, maxDimension: CGFloat) -> UIImage? {
         let size = image.size
         guard size.width > 0, size.height > 0 else { return nil }
         let ratio = min(1.0, maxDimension / max(size.width, size.height))
@@ -783,10 +783,27 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         format.opaque = true
         format.preferredRange = .standard
         let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
-        let normalized = renderer.image { _ in
+        return renderer.image { _ in
             image.draw(in: CGRect(origin: .zero, size: targetSize))
         }
-        return normalized.jpegData(compressionQuality: quality)
+    }
+
+    private func prepareJPEGData(from image: UIImage, maxDimension: CGFloat, maxBytes: Int) -> Data? {
+        guard let img = renderImage(image, maxDimension: maxDimension) else { return nil }
+        var bestData: Data?
+        for q in [CGFloat(0.82), CGFloat(0.76), CGFloat(0.70)] {
+            if let d = img.jpegData(compressionQuality: q) {
+                bestData = d
+                if d.count <= maxBytes {
+                    return d
+                }
+            }
+        }
+        if let fallbackImg = renderImage(image, maxDimension: 1280),
+           let fallbackData = fallbackImg.jpegData(compressionQuality: 0.78) {
+            return fallbackData
+        }
+        return bestData
     }
 
     func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
