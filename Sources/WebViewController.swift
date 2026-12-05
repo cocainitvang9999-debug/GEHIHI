@@ -179,6 +179,111 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         }
         window.addEventListener('DOMContentLoaded', attachThemeObserver);
         window.addEventListener('load', attachThemeObserver);
+
+        function normalizeCameraImage(f, idx) {
+          var needs = !/\\.[a-z0-9]{2,5}$/i.test(f.name) ||
+            !f.type || f.type === 'image/heic' || f.type === 'image/heif' ||
+            f.type === 'application/octet-stream';
+          if (!needs && (!f.type || f.type.indexOf('image/') !== 0)) {
+            return Promise.resolve(f);
+          }
+          return new Promise(function(resolve) {
+            var settled = false;
+            var objUrl = null;
+            var timer = null;
+            function fallbackFile() {
+              if (settled) return;
+              settled = true;
+              if (timer) clearTimeout(timer);
+              if (objUrl) { try { URL.revokeObjectURL(objUrl); } catch (e) {} }
+              var base = (f.name || ('photo-' + Date.now() + '-' + idx)).replace(/\\.[^.]*$/, '');
+              if (!base) base = 'photo-' + Date.now() + '-' + idx;
+              try {
+                resolve(new File([f], base + '.jpg', { type: 'image/jpeg', lastModified: f.lastModified || Date.now() }));
+              } catch (e) {
+                resolve(f);
+              }
+            }
+            try {
+              objUrl = URL.createObjectURL(f);
+              var img = new Image();
+              timer = setTimeout(fallbackFile, 4000);
+              img.onload = function() {
+                if (settled) return;
+                try {
+                  var maxEdge = 2048;
+                  var w = img.naturalWidth || img.width;
+                  var h = img.naturalHeight || img.height;
+                  if (!w || !h) { fallbackFile(); return; }
+                  if (w > maxEdge || h > maxEdge) {
+                    if (w >= h) { h = Math.round(h * maxEdge / w); w = maxEdge; }
+                    else { w = Math.round(w * maxEdge / h); h = maxEdge; }
+                  }
+                  var canvas = document.createElement('canvas');
+                  canvas.width = w;
+                  canvas.height = h;
+                  var ctx = canvas.getContext('2d');
+                  if (!ctx) { fallbackFile(); return; }
+                  ctx.drawImage(img, 0, 0, w, h);
+                  canvas.toBlob(function(blob) {
+                    if (settled) return;
+                    if (!blob) { fallbackFile(); return; }
+                    settled = true;
+                    if (timer) clearTimeout(timer);
+                    try { URL.revokeObjectURL(objUrl); } catch (e) {}
+                    var fname = 'photo-' + Date.now() + (idx ? ('-' + idx) : '') + '.jpg';
+                    try {
+                      resolve(new File([blob], fname, { type: 'image/jpeg', lastModified: Date.now() }));
+                    } catch (e) {
+                      resolve(f);
+                    }
+                  }, 'image/jpeg', 0.9);
+                } catch (err) {
+                  fallbackFile();
+                }
+              };
+              img.onerror = fallbackFile;
+              img.src = objUrl;
+            } catch (err) {
+              fallbackFile();
+            }
+          });
+        }
+
+        document.addEventListener('change', function(e) {
+          var input = e && e.target;
+          if (!input || input.tagName !== 'INPUT' || input.type !== 'file') return;
+          if (input.__heSkip) {
+            input.__heSkip = false;
+            return;
+          }
+          if (!input.files || input.files.length === 0 || typeof DataTransfer === 'undefined') return;
+          var origFiles = Array.prototype.slice.call(input.files);
+          var hasCapture = input.hasAttribute('capture');
+          var needsFix = hasCapture || origFiles.some(function(f) {
+            return !/\\.[a-z0-9]{2,5}$/i.test(f.name) ||
+              !f.type || f.type === 'image/heic' || f.type === 'image/heif' ||
+              f.type === 'application/octet-stream';
+          });
+          if (!needsFix) return;
+
+          e.stopImmediatePropagation();
+          e.preventDefault();
+          Promise.all(origFiles.map(function(f, idx) {
+            var fileNeeds = hasCapture || !/\\.[a-z0-9]{2,5}$/i.test(f.name) ||
+              !f.type || f.type === 'image/heic' || f.type === 'image/heif' ||
+              f.type === 'application/octet-stream';
+            return fileNeeds ? normalizeCameraImage(f, idx) : Promise.resolve(f);
+          })).then(function(fixedFiles) {
+            try {
+              var dt = new DataTransfer();
+              fixedFiles.forEach(function(rf) { dt.items.add(rf); });
+              input.files = dt.files;
+            } catch (err) {}
+            input.__heSkip = true;
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+          });
+        }, true);
       }
     })();
     """
@@ -218,6 +323,13 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         }
     }
 
+    override func present(_ viewControllerToPresent: UIViewController, animated flag: Bool, completion: (() -> Void)? = nil) {
+        if let picker = viewControllerToPresent as? UIImagePickerController, picker.sourceType == .camera {
+            picker.modalPresentationStyle = .fullScreen
+        }
+        super.present(viewControllerToPresent, animated: flag, completion: completion)
+    }
+
     // MARK: - Cấu hình WebView tràn viền
 
     private func setupWebView() {
@@ -240,13 +352,14 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         webView.isOpaque = false
         webView.backgroundColor = .clear
         webView.scrollView.backgroundColor = .clear
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
 
         view.addSubview(webView)
         NSLayoutConstraint.activate([
             webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            webView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            webView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor)
         ])
     }
 
