@@ -386,6 +386,50 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
           }
           return false;
         };
+
+        window.__geminiInjectHeavyImage = function(b64, filename) {
+          try {
+            var bin = atob(b64);
+            var bytes = new Uint8Array(bin.length);
+            for (var i = 0; i < bin.length; i++) {
+              bytes[i] = bin.charCodeAt(i);
+            }
+            var fname = filename || ('IMG_' + Date.now() + '.jpg');
+            var file = new File([bytes], fname, {
+              type: 'image/jpeg',
+              lastModified: Date.now()
+            });
+            var dt = new DataTransfer();
+            dt.items.add(file);
+
+            if (window.__geminiFocusComposer) {
+              window.__geminiFocusComposer();
+            }
+            var composer = document.querySelector('.ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], [contenteditable="true"], textarea');
+            if (composer && typeof ClipboardEvent !== 'undefined') {
+              var pasteEv = new ClipboardEvent('paste', {
+                bubbles: true,
+                cancelable: true,
+                clipboardData: dt
+              });
+              if (!pasteEv.clipboardData || !pasteEv.clipboardData.files || pasteEv.clipboardData.files.length === 0) {
+                try { Object.defineProperty(pasteEv, 'clipboardData', { value: dt }); } catch (err) {}
+              }
+              composer.dispatchEvent(pasteEv);
+              return 'paste';
+            }
+
+            var inp = document.querySelector('input[type="file"]');
+            if (inp) {
+              inp.files = dt.files;
+              inp.dispatchEvent(new Event('change', { bubbles: true }));
+              return 'input';
+            }
+            return 'none';
+          } catch (e) {
+            return 'error';
+          }
+        };
       }
     })();
     """
@@ -716,23 +760,23 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             self?.isPastingImage = true
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self, let jpegData = self.prepareJPEGData(from: image, maxDimension: 1920, maxBytes: 480_000) else {
+            guard let self = self, let jpegData = self.prepareJPEGData(from: image, maxDimension: 2560, quality: 0.90) else {
                 DispatchQueue.main.async { self?.isPastingImage = false }
                 return
             }
-            DispatchQueue.main.async {
-                UIPasteboard.general.setData(jpegData, forPasteboardType: UTType.jpeg.identifier)
-                if self.isFirstResponder {
-                    self.resignFirstResponder()
-                }
-                self.webView.evaluateJavaScript("window.__geminiFocusComposer && window.__geminiFocusComposer();") { [weak self] _, _ in
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                        guard let self = self else { return }
-                        self.webView.becomeFirstResponder()
-                        UIApplication.shared.sendAction(#selector(UIResponderStandardEditActions.paste(_:)), to: nil, from: nil, for: nil)
-                        self.isPastingImage = false
+            let b64 = jpegData.base64EncodedString()
+            let fname = "IMG_\(Int(Date().timeIntervalSince1970 * 1000)).jpg"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                guard let self = self else { return }
+                self.webView.callAsyncJavaScript(
+                    "return window.__geminiInjectHeavyImage ? window.__geminiInjectHeavyImage(b64, name) : 'missing';",
+                    arguments: ["b64": b64, "name": fname],
+                    in: nil,
+                    in: .page,
+                    completionHandler: { [weak self] _ in
+                        self?.isPastingImage = false
                     }
-                }
+                )
             }
         }
     }
@@ -788,22 +832,9 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         }
     }
 
-    private func prepareJPEGData(from image: UIImage, maxDimension: CGFloat, maxBytes: Int) -> Data? {
+    private func prepareJPEGData(from image: UIImage, maxDimension: CGFloat, quality: CGFloat) -> Data? {
         guard let img = renderImage(image, maxDimension: maxDimension) else { return nil }
-        var bestData: Data?
-        for q in [CGFloat(0.86), CGFloat(0.80), CGFloat(0.74)] {
-            if let d = img.jpegData(compressionQuality: q) {
-                bestData = d
-                if d.count <= maxBytes {
-                    return d
-                }
-            }
-        }
-        if let fallbackImg = renderImage(image, maxDimension: 1600),
-           let fallbackData = fallbackImg.jpegData(compressionQuality: 0.78) {
-            return fallbackData
-        }
-        return bestData
+        return img.jpegData(compressionQuality: quality)
     }
 
     func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
