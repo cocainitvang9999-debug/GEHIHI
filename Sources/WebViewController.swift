@@ -395,6 +395,13 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
     override func present(_ viewControllerToPresent: UIViewController, animated flag: Bool, completion: (() -> Void)? = nil) {
         if let picker = viewControllerToPresent as? UIImagePickerController, picker.sourceType == .camera {
+            if picker.delegate !== self {
+                picker.delegate?.imagePickerControllerDidCancel?(picker)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    self?.presentNativeCamera()
+                }
+                return
+            }
             picker.modalPresentationStyle = .fullScreen
         }
         super.present(viewControllerToPresent, animated: flag, completion: completion)
@@ -629,12 +636,12 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             self?.isPastingImage = true
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self, let normalized = self.prepareNormalizedImage(from: image, maxDimension: 1600) else {
+            guard let self = self, let jpegData = self.prepareJPEGData(from: image, maxDimension: 1280, quality: 0.75) else {
                 DispatchQueue.main.async { self?.isPastingImage = false }
                 return
             }
             DispatchQueue.main.async {
-                UIPasteboard.general.image = normalized
+                UIPasteboard.general.setData(jpegData, forPasteboardType: UTType.jpeg.identifier)
                 if self.isFirstResponder {
                     self.resignFirstResponder()
                 }
@@ -685,7 +692,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         present(picker, animated: true)
     }
 
-    private func prepareNormalizedImage(from image: UIImage, maxDimension: CGFloat) -> UIImage? {
+    private func prepareJPEGData(from image: UIImage, maxDimension: CGFloat, quality: CGFloat) -> Data? {
         let size = image.size
         guard size.width > 0, size.height > 0 else { return nil }
         let ratio = min(1.0, maxDimension / max(size.width, size.height))
@@ -696,9 +703,10 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         format.opaque = true
         format.preferredRange = .standard
         let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
-        return renderer.image { _ in
+        let normalized = renderer.image { _ in
             image.draw(in: CGRect(origin: .zero, size: targetSize))
         }
+        return normalized.jpegData(compressionQuality: quality)
     }
 
     func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
