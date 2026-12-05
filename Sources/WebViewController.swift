@@ -19,6 +19,8 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     private var popupContainer: UIView?
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
     private var isDarkBackground: Bool?
+    private var lastUploadDebugLog: String?
+    private var lastUploadAlertTime: Date = .distantPast
 
     private let quickActionStack = UIStackView()
     private var quickActionButtons: [UIButton] = []
@@ -149,6 +151,50 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             var r = Math.random() * 16 | 0, v = c === 'x' ? r : (r & 0x3 | 0x8);
             return v.toString(16);
           });
+        };
+      }
+      if (typeof URL !== 'undefined' && !URL.canParse) {
+        URL.canParse = function(url, base) {
+          try {
+            new URL(url, base);
+            return true;
+          } catch (e) {
+            return false;
+          }
+        };
+      }
+      if (typeof Object.groupBy !== 'function') {
+        Object.groupBy = function(items, callbackFn) {
+          var obj = Object.create(null);
+          var i = 0;
+          for (var item of items) {
+            var key = callbackFn(item, i++);
+            if (!Object.prototype.hasOwnProperty.call(obj, key)) {
+              obj[key] = [];
+            }
+            obj[key].push(item);
+          }
+          return obj;
+        };
+      }
+      if (typeof AbortSignal !== 'undefined' && !AbortSignal.any && typeof AbortController !== 'undefined') {
+        AbortSignal.any = function(signals) {
+          var controller = new AbortController();
+          var list = Array.from(signals || []);
+          for (var i = 0; i < list.length; i++) {
+            var sig = list[i];
+            if (!sig) continue;
+            if (sig.aborted) {
+              controller.abort(sig.reason);
+              return controller.signal;
+            }
+            (function(s) {
+              s.addEventListener('abort', function() {
+                controller.abort(s.reason);
+              }, { once: true });
+            })(sig);
+          }
+          return controller.signal;
         };
       }
 
@@ -470,10 +516,91 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
           }
         }, true);
 
+        function recordAttachInfo(file, route) {
+          try {
+            window.__geminiLastAttachInfo = {
+              name: (file && file.name) ? file.name : 'unknown',
+              type: (file && file.type) ? file.type : 'none',
+              size: (file && typeof file.size === 'number') ? file.size : -1,
+              route: route || 'unknown',
+              ts: Date.now()
+            };
+          } catch (e) {}
+        }
+
+        function reportUploadIssue(kind, detail) {
+          try {
+            var info = window.__geminiLastAttachInfo;
+            if (!info || (Date.now() - info.ts) > 12000) return;
+            var msg = kind + ' | ' + detail + ' | file=' + info.name + ' (' + info.type + ', ' + info.size + 'B, via=' + info.route + ')';
+            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.uploadDebug) {
+              window.webkit.messageHandlers.uploadDebug.postMessage(msg);
+            }
+          } catch (e) {}
+        }
+
+        if (typeof window.fetch === 'function' && !window.fetch.__heObserved) {
+          var origFetch = window.fetch;
+          var wrappedFetch = function(input, init) {
+            var reqUrl = (typeof input === 'string') ? input : ((input && input.url) ? input.url : '');
+            return origFetch.apply(this, arguments).then(function(res) {
+              if (res && res.status >= 400) {
+                reportUploadIssue('HTTP ' + res.status, String(reqUrl).slice(0, 160));
+              }
+              return res;
+            }, function(err) {
+              reportUploadIssue('FETCH-ERR', ((err && err.message) ? err.message : String(err)) + ' @ ' + String(reqUrl).slice(0, 140));
+              throw err;
+            });
+          };
+          wrappedFetch.__heObserved = true;
+          window.fetch = wrappedFetch;
+        }
+
+        if (typeof XMLHttpRequest !== 'undefined' && !XMLHttpRequest.prototype.__heObserved) {
+          XMLHttpRequest.prototype.__heObserved = true;
+          var origXhrOpen = XMLHttpRequest.prototype.open;
+          var origXhrSend = XMLHttpRequest.prototype.send;
+          XMLHttpRequest.prototype.open = function(method, url) {
+            this.__heUrl = url ? String(url) : '';
+            return origXhrOpen.apply(this, arguments);
+          };
+          XMLHttpRequest.prototype.send = function() {
+            var xhr = this;
+            if (!xhr.__heHooked) {
+              xhr.__heHooked = true;
+              xhr.addEventListener('load', function() {
+                if (xhr.status >= 400) {
+                  reportUploadIssue('XHR ' + xhr.status, String(xhr.__heUrl || '').slice(0, 160));
+                }
+              });
+              xhr.addEventListener('error', function() {
+                reportUploadIssue('XHR-ERR', String(xhr.__heUrl || '').slice(0, 160));
+              });
+            }
+            return origXhrSend.apply(this, arguments);
+          };
+        }
+
+        window.addEventListener('error', function(ev) {
+          var msg = (ev && ev.message) ? ev.message : 'JS error';
+          reportUploadIssue('JS-ERR', msg);
+        });
+        window.addEventListener('unhandledrejection', function(ev) {
+          var r = ev && ev.reason;
+          var msg = (r && r.message) ? r.message : String(r || 'rejection');
+          reportUploadIssue('PROMISE-ERR', msg);
+        });
+
         document.addEventListener('change', function(e) {
           var input = e && e.target;
-          if (!input || input.tagName !== 'INPUT' || input.type !== 'file' || input.__heBypass) return;
+          if (!input || input.tagName !== 'INPUT' || input.type !== 'file') return;
+          if (input.files && input.files.length > 0 && !input.__heBypass) {
+            recordAttachInfo(input.files[0], 'dom-change');
+          }
+          if (input.__heBypass) return;
           if (runWithNormalizedFiles(input, function() {
+            if (input.files && input.files.length > 0) recordAttachInfo(input.files[0], 'dom-normalized');
             input.dispatchEvent(new Event('change', { bubbles: true }));
           })) {
             e.stopImmediatePropagation();
@@ -500,10 +627,10 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
             var inp = window.__geminiLastFileInput || document.querySelector('input[type="file"]');
             if (inp) {
+              recordAttachInfo(file, 'native-input');
               inp.files = dt.files;
               inp.__heBypass = true;
               setTimeout(function() { inp.__heBypass = false; }, 0);
-              inp.dispatchEvent(new Event('input', { bubbles: true }));
               inp.dispatchEvent(new Event('change', { bubbles: true }));
               window.__geminiLastFileInput = null;
               return 'input';
@@ -513,18 +640,22 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             if (composer) {
               composer.focus();
               if (typeof ClipboardEvent !== 'undefined') {
-                var pasteEv = new ClipboardEvent('paste', {
-                  bubbles: true,
-                  cancelable: true,
-                  clipboardData: dt
-                });
-                if (!pasteEv.clipboardData || !pasteEv.clipboardData.files || pasteEv.clipboardData.files.length === 0) {
-                  try { Object.defineProperty(pasteEv, 'clipboardData', { value: dt }); } catch (err) {}
-                }
-                composer.dispatchEvent(pasteEv);
-                if (pasteEv.defaultPrevented) return 'paste';
+                try {
+                  recordAttachInfo(file, 'native-paste');
+                  var pasteEv = new ClipboardEvent('paste', {
+                    bubbles: true,
+                    cancelable: true,
+                    clipboardData: dt
+                  });
+                  if (!pasteEv.clipboardData || !pasteEv.clipboardData.files || pasteEv.clipboardData.files.length === 0) {
+                    try { Object.defineProperty(pasteEv, 'clipboardData', { value: dt }); } catch (err) {}
+                  }
+                  composer.dispatchEvent(pasteEv);
+                  return 'paste';
+                } catch (pasteErr) {}
               }
               if (typeof DragEvent !== 'undefined') {
+                recordAttachInfo(file, 'native-drop');
                 var dropEv = new DragEvent('drop', {
                   bubbles: true,
                   cancelable: true,
@@ -536,7 +667,6 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
                 composer.dispatchEvent(dropEv);
                 return 'drop';
               }
-              return 'paste';
             }
             return 'none';
           } catch (e) {
@@ -565,6 +695,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         progressObservation?.invalidate()
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "themeColor")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nativeCamera")
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "uploadDebug")
     }
 
     override func viewDidLoad() {
@@ -624,6 +755,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         config.userContentController.addUserScript(script)
         config.userContentController.add(WeakScriptHandler(self), name: "themeColor")
         config.userContentController.add(WeakScriptHandler(self), name: "nativeCamera")
+        config.userContentController.add(WeakScriptHandler(self), name: "uploadDebug")
 
         webView = WKWebView(frame: .zero, configuration: config)
         webView.translatesAutoresizingMaskIntoConstraints = false
@@ -716,7 +848,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         view.addSubview(quickActionStack)
         NSLayoutConstraint.activate([
             quickActionStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            quickActionStack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -128)
+            quickActionStack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -172)
         ])
     }
 
@@ -827,6 +959,20 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         if message.name == "nativeCamera" {
             DispatchQueue.main.async { [weak self] in
                 self?.presentNativeCamera()
+            }
+            return
+        }
+        if message.name == "uploadDebug", let debugMsg = message.body as? String {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.lastUploadDebugLog = debugMsg
+                let now = Date()
+                if now.timeIntervalSince(self.lastUploadAlertTime) >= 5.0, self.presentedViewController == nil {
+                    self.lastUploadAlertTime = now
+                    let alert = UIAlertController(title: "Chi tiết lỗi tải ảnh", message: debugMsg, preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "OK", style: .default))
+                    self.present(alert, animated: true)
+                }
             }
             return
         }
@@ -945,6 +1091,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         let format = UIGraphicsImageRendererFormat.default()
         format.scale = 1.0
         format.opaque = true
+        format.preferredRange = .standard
         let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
         let normalized = renderer.image { _ in
             image.draw(in: CGRect(origin: .zero, size: targetSize))
@@ -991,6 +1138,14 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
         sheet.addAction(UIAlertAction(title: "Chụp ảnh gửi Gemini", style: .default) { [weak self] _ in
             self?.presentNativeCamera()
+        })
+
+        sheet.addAction(UIAlertAction(title: "Xem log lỗi upload", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            let msg = self.lastUploadDebugLog ?? "Chưa ghi nhận lỗi upload nào."
+            let alert = UIAlertController(title: "Log upload gần nhất", message: msg, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            self.present(alert, animated: true)
         })
 
         sheet.addAction(UIAlertAction(title: "Trang chủ Gemini", style: .default) { [weak self] _ in
