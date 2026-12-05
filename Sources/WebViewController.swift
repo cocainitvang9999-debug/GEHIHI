@@ -760,7 +760,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             self?.isPastingImage = true
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self, let jpegData = self.prepareJPEGData(from: image, maxDimension: 2560, quality: 0.90) else {
+            guard let self = self, let jpegData = self.prepareJPEGData(from: image, maxDimension: 1600, maxBytes: 280_000) else {
                 DispatchQueue.main.async { self?.isPastingImage = false }
                 return
             }
@@ -832,9 +832,28 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         }
     }
 
-    private func prepareJPEGData(from image: UIImage, maxDimension: CGFloat, quality: CGFloat) -> Data? {
+    private func prepareJPEGData(from image: UIImage, maxDimension: CGFloat, maxBytes: Int) -> Data? {
         guard let img = renderImage(image, maxDimension: maxDimension) else { return nil }
-        return img.jpegData(compressionQuality: quality)
+        var bestData: Data?
+        for q in [CGFloat(0.82), CGFloat(0.76), CGFloat(0.70)] {
+            if let d = img.jpegData(compressionQuality: q) {
+                bestData = d
+                if d.count <= maxBytes {
+                    return d
+                }
+            }
+        }
+        if let fallbackImg = renderImage(image, maxDimension: 1280) {
+            for q in [CGFloat(0.75), CGFloat(0.68)] {
+                if let fd = fallbackImg.jpegData(compressionQuality: q) {
+                    bestData = fd
+                    if fd.count <= maxBytes {
+                        return fd
+                    }
+                }
+            }
+        }
+        return bestData
     }
 
     func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
