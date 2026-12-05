@@ -1,0 +1,35 @@
+name: GeminiApp
+options:
+  bundleIdPrefix: com.custom
+  deploymentTarget:
+    iOS: "14.0"
+
+targets:
+  GeminiApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      - path: Assets.xcassets
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.custom.geminiwrapper
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        IPHONEOS_DEPLOYMENT_TARGET: "14.0"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Gemini
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSCameraUsageDescription: "Cần quyền Camera để chụp ảnh gửi cho Gemini."
+        NSPhotoLibraryUsageDescription: "Cần quyền Thư viện ảnh để chọn ảnh gửi cho Gemini."
+        NSPhotoLibraryAddUsageDescription: "Cần quyền lưu ảnh từ Gemini vào Thư viện."
+        NSMicrophoneUsageDescription: "Cần quyền Micro để dùng nhập giọng nói trên Gemini."
