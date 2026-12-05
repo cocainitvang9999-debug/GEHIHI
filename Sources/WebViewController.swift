@@ -23,8 +23,8 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
     private let quickActionStack = UIStackView()
     private var quickActionButtons: [UIButton] = []
-    private let quickActionToggleButton = UIButton(type: .system)
-    private var isQuickBarExpanded = true
+    private var quickActionBottomConstraint: NSLayoutConstraint?
+    private var isQuickBarExpanded = false
 
     private let progressView = UIProgressView(progressViewStyle: .bar)
     private var progressObservation: NSKeyValueObservation?
@@ -319,7 +319,49 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
           }
         };
 
+        function isGeminiPlusButton(btn) {
+          if (!btn || btn.closest('[contenteditable="true"]')) return false;
+          var r = btn.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0 || r.width > 72 || r.height > 72) return false;
+          if (r.top < window.innerHeight - 240 || r.left > window.innerWidth * 0.45) return false;
+          var label = (
+            (btn.getAttribute('aria-label') || '') + ' ' +
+            (btn.getAttribute('mattooltip') || '') + ' ' +
+            (btn.getAttribute('data-tooltip') || '') + ' ' +
+            (btn.getAttribute('title') || '')
+          ).toLowerCase();
+          if (/(model|voice|mic|send|hydrogen|gemini)/.test(label)) return false;
+          if (/(add|upload|file|attach|thêm|tải|đính kèm)/.test(label)) return true;
+          var txt = (btn.innerText || btn.textContent || '').trim().toLowerCase();
+          return txt === '+' || txt === 'add';
+        }
+
+        document.addEventListener('click', function(e) {
+          var btn = e.target && e.target.closest ? e.target.closest('button, [role="button"]') : null;
+          if (btn && isGeminiPlusButton(btn)) {
+            if (window.__geminiAllowWebPlusOnce) {
+              window.__geminiAllowWebPlusOnce = false;
+              return;
+            }
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            var composerBox = btn.closest('form, .input-area-container, [class*="input-area"], [class*="composer"]');
+            var topEdge = composerBox ? composerBox.getBoundingClientRect().top : (btn.getBoundingClientRect().top - 56);
+            var offset = Math.max(120, Math.min(260, Math.round(window.innerHeight - topEdge + 12)));
+            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.toggleQuickBar) {
+              window.webkit.messageHandlers.toggleQuickBar.postMessage({ action: 'toggle', offset: offset });
+            }
+            return;
+          }
+          if (window.__geminiQuickBarOpen) {
+            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.toggleQuickBar) {
+              window.webkit.messageHandlers.toggleQuickBar.postMessage({ action: 'close' });
+            }
+          }
+        }, true);
+
         window.__geminiOpenWebFiles = function() {
+          window.__geminiAllowWebPlusOnce = true;
           var selectors = [
             'button[aria-label*="Add"]',
             'button[aria-label*="Upload"]',
@@ -336,6 +378,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
               return true;
             }
           }
+          window.__geminiAllowWebPlusOnce = false;
           var inp = document.querySelector('input[type="file"]');
           if (inp) {
             inp.click();
@@ -360,6 +403,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         NotificationCenter.default.removeObserver(self)
         progressObservation?.invalidate()
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "themeColor")
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "toggleQuickBar")
     }
 
     override func viewDidLoad() {
@@ -397,8 +441,15 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         if let picker = viewControllerToPresent as? UIImagePickerController, picker.sourceType == .camera {
             if picker.delegate !== self {
                 picker.delegate?.imagePickerControllerDidCancel?(picker)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                    self?.presentNativeCamera()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                    guard let self = self else { return }
+                    if self.presentedViewController != nil {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                            self?.presentNativeCamera()
+                        }
+                    } else {
+                        self.presentNativeCamera()
+                    }
                 }
                 return
             }
@@ -419,6 +470,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         let script = WKUserScript(source: injectScript, injectionTime: .atDocumentStart, forMainFrameOnly: false)
         config.userContentController.addUserScript(script)
         config.userContentController.add(WeakScriptHandler(self), name: "themeColor")
+        config.userContentController.add(WeakScriptHandler(self), name: "toggleQuickBar")
 
         webView = WKWebView(frame: .zero, configuration: config)
         webView.translatesAutoresizingMaskIntoConstraints = false
@@ -461,12 +513,12 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         }
     }
 
-    // MARK: - Thanh nút nổi nhanh (Ảnh / Camera / Tệp / Menu / Thu gọn)
+    // MARK: - Thanh nút nổi bật lên khi bấm nút + (Ảnh / Camera / Tệp / Menu)
 
     private func makeCircleButton(symbol: String, diameter: CGFloat, label: String, action: Selector) -> UIButton {
         let btn = UIButton(type: .system)
         btn.translatesAutoresizingMaskIntoConstraints = false
-        let cfg = UIImage.SymbolConfiguration(pointSize: diameter > 36 ? 16 : 13, weight: .medium)
+        let cfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
         btn.setImage(UIImage(systemName: symbol, withConfiguration: cfg), for: .normal)
         btn.accessibilityLabel = label
         btn.layer.cornerRadius = diameter / 2.0
@@ -484,6 +536,9 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         quickActionStack.axis = .horizontal
         quickActionStack.alignment = .center
         quickActionStack.spacing = 10
+        quickActionStack.isHidden = true
+        quickActionStack.alpha = 0.0
+        quickActionStack.isUserInteractionEnabled = false
 
         let photoBtn = makeCircleButton(symbol: "photo", diameter: 40, label: "Chọn ảnh", action: #selector(handleQuickPhotoTap))
         let camBtn = makeCircleButton(symbol: "camera", diameter: 40, label: "Chụp ảnh", action: #selector(handleQuickCameraTap))
@@ -491,44 +546,66 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         let menuBtn = makeCircleButton(symbol: "ellipsis", diameter: 40, label: "Menu", action: #selector(openMenu))
         quickActionButtons = [photoBtn, camBtn, fileBtn, menuBtn]
 
-        let toggleCfg = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
-        quickActionToggleButton.translatesAutoresizingMaskIntoConstraints = false
-        quickActionToggleButton.setImage(UIImage(systemName: "xmark", withConfiguration: toggleCfg), for: .normal)
-        quickActionToggleButton.accessibilityLabel = "Thu gọn thanh nhanh"
-        quickActionToggleButton.layer.cornerRadius = 17
-        quickActionToggleButton.layer.masksToBounds = false
-        quickActionToggleButton.addTarget(self, action: #selector(toggleQuickActionBar), for: .touchUpInside)
-        NSLayoutConstraint.activate([
-            quickActionToggleButton.widthAnchor.constraint(equalToConstant: 34),
-            quickActionToggleButton.heightAnchor.constraint(equalToConstant: 34)
-        ])
-
         for btn in quickActionButtons {
             quickActionStack.addArrangedSubview(btn)
         }
-        quickActionStack.addArrangedSubview(quickActionToggleButton)
 
         view.addSubview(quickActionStack)
+        let bottomConstraint = quickActionStack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -136)
+        quickActionBottomConstraint = bottomConstraint
         NSLayoutConstraint.activate([
             quickActionStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            quickActionStack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -172)
+            bottomConstraint
         ])
     }
 
-    @objc private func toggleQuickActionBar() {
-        isQuickBarExpanded.toggle()
-        let toggleCfg = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
-        let sym = isQuickBarExpanded ? "xmark" : "plus"
-        quickActionToggleButton.setImage(UIImage(systemName: sym, withConfiguration: toggleCfg), for: .normal)
-        quickActionToggleButton.accessibilityLabel = isQuickBarExpanded ? "Thu gọn thanh nhanh" : "Mở rộng thanh nhanh"
-
-        UIView.animate(withDuration: 0.2, animations: {
-            for btn in self.quickActionButtons {
-                btn.isHidden = !self.isQuickBarExpanded
-                btn.alpha = self.isQuickBarExpanded ? 1.0 : 0.0
+    private func setQuickBarVisible(_ visible: Bool, bottomOffset: CGFloat? = nil) {
+        if visible {
+            isQuickBarExpanded = true
+            if let offset = bottomOffset {
+                let clamped = max(120.0, min(260.0, offset))
+                quickActionBottomConstraint?.constant = -clamped
             }
-            self.quickActionStack.layoutIfNeeded()
-        })
+            quickActionStack.isHidden = false
+            quickActionStack.alpha = 1.0
+            quickActionStack.isUserInteractionEnabled = true
+            view.layoutIfNeeded()
+            webView.evaluateJavaScript("window.__geminiQuickBarOpen = true;", completionHandler: nil)
+
+            for (idx, btn) in quickActionButtons.enumerated() {
+                btn.alpha = 0.0
+                btn.transform = CGAffineTransform(translationX: 0, y: 24).scaledBy(x: 0.65, y: 0.65)
+                UIView.animate(
+                    withDuration: 0.34,
+                    delay: Double(idx) * 0.03,
+                    usingSpringWithDamping: 0.76,
+                    initialSpringVelocity: 0.6,
+                    options: [.allowUserInteraction, .beginFromCurrentState]
+                ) {
+                    btn.alpha = 1.0
+                    btn.transform = .identity
+                }
+            }
+        } else {
+            isQuickBarExpanded = false
+            quickActionStack.isUserInteractionEnabled = false
+            webView.evaluateJavaScript("window.__geminiQuickBarOpen = false;", completionHandler: nil)
+
+            UIView.animate(withDuration: 0.18, delay: 0, options: [.beginFromCurrentState]) {
+                for btn in self.quickActionButtons {
+                    btn.alpha = 0.0
+                    btn.transform = CGAffineTransform(translationX: 0, y: 18).scaledBy(x: 0.7, y: 0.7)
+                }
+            } completion: { _ in
+                if !self.isQuickBarExpanded {
+                    self.quickActionStack.isHidden = true
+                    self.quickActionStack.alpha = 0.0
+                    for btn in self.quickActionButtons {
+                        btn.transform = .identity
+                    }
+                }
+            }
+        }
     }
 
     private func updateQuickActionBarAppearance() {
@@ -538,7 +615,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             ? UIColor(red: 227/255, green: 227/255, blue: 227/255, alpha: 1.0)
             : UIColor(red: 32/255, green: 33/255, blue: 36/255, alpha: 1.0)
 
-        for btn in quickActionButtons + [quickActionToggleButton] {
+        for btn in quickActionButtons {
             btn.backgroundColor = bgColor
             btn.tintColor = tintColor
             if dark {
@@ -562,37 +639,26 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             name: UIResponder.keyboardWillShowNotification,
             object: nil
         )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleKeyboardWillHide),
-            name: UIResponder.keyboardWillHideNotification,
-            object: nil
-        )
     }
 
     @objc private func handleKeyboardWillShow() {
-        quickActionStack.isUserInteractionEnabled = false
-        UIView.animate(withDuration: 0.2) {
-            self.quickActionStack.alpha = 0.0
-        }
-    }
-
-    @objc private func handleKeyboardWillHide() {
-        quickActionStack.isUserInteractionEnabled = true
-        UIView.animate(withDuration: 0.2) {
-            self.quickActionStack.alpha = 1.0
+        if isQuickBarExpanded {
+            setQuickBarVisible(false)
         }
     }
 
     @objc private func handleQuickPhotoTap() {
+        setQuickBarVisible(false)
         presentNativePhotoLibrary()
     }
 
     @objc private func handleQuickCameraTap() {
+        setQuickBarVisible(false)
         presentNativeCamera()
     }
 
     @objc private func handleQuickFileTap() {
+        setQuickBarVisible(false)
         webView.evaluateJavaScript("window.__geminiOpenWebFiles && window.__geminiOpenWebFiles();", completionHandler: nil)
     }
 
@@ -619,6 +685,20 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     // MARK: - Đồng bộ màu nền thanh trạng thái & Pasteboard Image Pipeline
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "toggleQuickBar", let payload = message.body as? [String: Any],
+           let action = payload["action"] as? String {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if action == "toggle" {
+                    let offsetNum = payload["offset"] as? NSNumber
+                    let offset = offsetNum.map { CGFloat($0.doubleValue) }
+                    self.setQuickBarVisible(!self.isQuickBarExpanded, bottomOffset: offset)
+                } else if action == "close", self.isQuickBarExpanded {
+                    self.setQuickBarVisible(false)
+                }
+            }
+            return
+        }
         guard message.name == "themeColor", let rgbString = message.body as? String else { return }
         if let parsed = parseRGB(rgbString) {
             DispatchQueue.main.async { [weak self] in
@@ -636,7 +716,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             self?.isPastingImage = true
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self, let jpegData = self.prepareJPEGData(from: image, maxDimension: 1280, quality: 0.75) else {
+            guard let self = self, let jpegData = self.prepareJPEGData(from: image, maxDimension: 2048, quality: 0.90) else {
                 DispatchQueue.main.async { self?.isPastingImage = false }
                 return
             }
@@ -743,6 +823,9 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     // MARK: - Menu ẩn (Lắc máy hoặc chạm 2 ngón tay 2 lần)
 
     @objc private func openMenu() {
+        if isQuickBarExpanded {
+            setQuickBarVisible(false)
+        }
         guard presentedViewController == nil else { return }
         let sheet = UIAlertController(title: "Gemini", message: "Mẹo: Lắc máy hoặc chạm 2 ngón 2 lần để mở menu này", preferredStyle: .actionSheet)
 
