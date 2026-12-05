@@ -2,6 +2,10 @@ import UIKit
 import WebKit
 import PhotosUI
 import UniformTypeIdentifiers
+import ImageIO
+#if canImport(libwebp)
+import libwebp
+#endif
 
 private final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
     weak var delegate: WKScriptMessageHandler?
@@ -387,16 +391,17 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
           return false;
         };
 
-        window.__geminiInjectHeavyImage = function(b64, filename) {
+        window.__geminiInjectHeavyImage = function(b64, filename, mimeType) {
           try {
             var bin = atob(b64);
             var bytes = new Uint8Array(bin.length);
             for (var i = 0; i < bin.length; i++) {
               bytes[i] = bin.charCodeAt(i);
             }
-            var fname = filename || ('IMG_' + Date.now() + '.jpg');
+            var safeMime = mimeType || 'image/jpeg';
+            var fname = filename || ('IMG_' + Date.now() + (safeMime === 'image/webp' ? '.webp' : '.jpg'));
             var file = new File([bytes], fname, {
-              type: 'image/jpeg',
+              type: safeMime,
               lastModified: Date.now()
             });
             var dt = new DataTransfer();
@@ -760,17 +765,17 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             self?.isPastingImage = true
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self, let jpegData = self.prepareJPEGData(from: image, maxDimension: 1600, maxBytes: 280_000) else {
+            guard let self = self, let encoded = self.prepareOptimizedImageData(from: image, maxBytes: 280_000) else {
                 DispatchQueue.main.async { self?.isPastingImage = false }
                 return
             }
-            let b64 = jpegData.base64EncodedString()
-            let fname = "IMG_\(Int(Date().timeIntervalSince1970 * 1000)).jpg"
+            let b64 = encoded.data.base64EncodedString()
+            let fname = "IMG_\(Int(Date().timeIntervalSince1970 * 1000)).\(encoded.ext)"
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
                 guard let self = self else { return }
                 self.webView.callAsyncJavaScript(
-                    "return window.__geminiInjectHeavyImage ? window.__geminiInjectHeavyImage(b64, name) : 'missing';",
-                    arguments: ["b64": b64, "name": fname],
+                    "return window.__geminiInjectHeavyImage ? window.__geminiInjectHeavyImage(b64, name, mime) : 'missing';",
+                    arguments: ["b64": b64, "name": fname, "mime": encoded.mime],
                     in: nil,
                     in: .page,
                     completionHandler: { [weak self] _ in
@@ -832,28 +837,88 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         }
     }
 
-    private func prepareJPEGData(from image: UIImage, maxDimension: CGFloat, maxBytes: Int) -> Data? {
-        guard let img = renderImage(image, maxDimension: maxDimension) else { return nil }
-        var bestData: Data?
-        for q in [CGFloat(0.82), CGFloat(0.76), CGFloat(0.70)] {
-            if let d = img.jpegData(compressionQuality: q) {
-                bestData = d
-                if d.count <= maxBytes {
-                    return d
-                }
+    private func encodeImageIOJPEG(_ image: UIImage, quality: CGFloat) -> Data? {
+        guard let cgImage = image.cgImage else { return nil }
+        let outData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(outData, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: quality,
+            kCGImageDestinationOptimizeColorForSharing: true
+        ]
+        CGImageDestinationAddImage(dest, cgImage, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return outData as Data
+    }
+
+    #if canImport(libwebp)
+    private func encodeWebP(_ image: UIImage, quality: Float) -> Data? {
+        guard let cgImage = image.cgImage else { return nil }
+        let w = cgImage.width
+        let h = cgImage.height
+        guard w > 0, h > 0 else { return nil }
+        let bytesPerRow = w * 4
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? Optional(CGColorSpaceCreateDeviceRGB()),
+              let ctx = CGContext(
+                  data: nil,
+                  width: w,
+                  height: h,
+                  bitsPerComponent: 8,
+                  bytesPerRow: bytesPerRow,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return nil }
+        ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let baseAddr = ctx.data else { return nil }
+        let rgbaPtr = baseAddr.assumingMemoryBound(to: UInt8.self)
+        var outPtr: UnsafeMutablePointer<UInt8>?
+        let outSize = WebPEncodeRGBA(rgbaPtr, Int32(w), Int32(h), Int32(bytesPerRow), quality, &outPtr)
+        guard outSize > 0, let validOut = outPtr else {
+            if let ptr = outPtr { WebPFree(ptr) }
+            return nil
+        }
+        defer { WebPFree(validOut) }
+        return Data(bytes: validOut, count: outSize)
+    }
+    #endif
+
+    private func binarySearchFit(maxBytes: Int, minQ: Double, maxQ: Double, steps: Int = 5, encode: (Double) -> Data?) -> Data? {
+        var lo = minQ
+        var hi = maxQ
+        var bestFit: Data?
+        for _ in 0..<steps {
+            let mid = (lo + hi) * 0.5
+            guard let d = encode(mid) else { break }
+            if d.count <= maxBytes {
+                bestFit = d
+                lo = mid
+            } else {
+                hi = mid
             }
         }
-        if let fallbackImg = renderImage(image, maxDimension: 1280) {
-            for q in [CGFloat(0.75), CGFloat(0.68)] {
-                if let fd = fallbackImg.jpegData(compressionQuality: q) {
-                    bestData = fd
-                    if fd.count <= maxBytes {
-                        return fd
-                    }
-                }
+        return bestFit
+    }
+
+    private func prepareOptimizedImageData(from image: UIImage, maxBytes: Int) -> (data: Data, ext: String, mime: String)? {
+        for dim in [CGFloat(1920), CGFloat(1600), CGFloat(1280)] {
+            guard let img = renderImage(image, maxDimension: dim) else { continue }
+            #if canImport(libwebp)
+            if let webp = binarySearchFit(maxBytes: maxBytes, minQ: 52.0, maxQ: 90.0, encode: { encodeWebP(img, quality: Float($0)) }) {
+                return (webp, "webp", "image/webp")
+            }
+            #endif
+            if let jpg = binarySearchFit(maxBytes: maxBytes, minQ: 0.50, maxQ: 0.90, encode: { encodeImageIOJPEG(img, quality: CGFloat($0)) }) {
+                return (jpg, "jpg", "image/jpeg")
             }
         }
-        return bestData
+        if let fallbackImg = renderImage(image, maxDimension: 1280),
+           let fallbackData = encodeImageIOJPEG(fallbackImg, quality: 0.68) ?? fallbackImg.jpegData(compressionQuality: 0.68) {
+            return (fallbackData, "jpg", "image/jpeg")
+        }
+        return nil
     }
 
     func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
