@@ -1,0 +1,48 @@
+name: Build Gemini IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout mã nguồn
+        uses: actions/checkout@v4
+
+      - name: Tạo App Icon Gemini
+        run: swift scripts/make_icon.swift
+
+      - name: Cài đặt XcodeGen
+        run: brew install xcodegen
+
+      - name: Tạo file .xcodeproj
+        run: xcodegen generate
+
+      - name: Biên dịch ứng dụng iOS (Unsigned)
+        run: |
+          xcodebuild \
+            -project GeminiApp.xcodeproj \
+            -scheme GeminiApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Đóng gói thành file .ipa
+        run: |
+          test -f build/Build/Products/Release-iphoneos/GeminiApp.app/GeminiApp
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/GeminiApp.app Payload/
+          zip -r Gemini.ipa Payload
+          ls -lh Gemini.ipa
+
+      - name: Xuất file Gemini.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gemini-IPA
+          path: Gemini.ipa
