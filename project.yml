@@ -4,6 +4,11 @@ options:
   deploymentTarget:
     iOS: "14.0"
 
+packages:
+  libwebp-Xcode:
+    url: https://github.com/SDWebImage/libwebp-Xcode
+    from: "1.1.0"
+
 targets:
   GeminiApp:
     type: application
@@ -11,6 +16,9 @@ targets:
     sources:
       - path: Sources
       - path: Assets.xcassets
+    dependencies:
+      - package: libwebp-Xcode
+        product: libwebp
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.custom.geminiwrapper
