@@ -19,6 +19,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     private var popupContainer: UIView?
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
     private var isDarkBackground: Bool?
+    private var isPastingImage = false
 
     private let quickActionStack = UIStackView()
     private var quickActionButtons: [UIButton] = []
@@ -380,7 +381,9 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        becomeFirstResponder()
+        if !isPastingImage {
+            becomeFirstResponder()
+        }
     }
 
     // Lắc máy để mở menu ẩn
@@ -622,18 +625,25 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     }
 
     private func pasteImageToGemini(_ image: UIImage) {
+        DispatchQueue.main.async { [weak self] in
+            self?.isPastingImage = true
+        }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self, let jpegData = self.prepareJPEGData(from: image, maxDimension: 1600) else { return }
+            guard let self = self, let normalized = self.prepareNormalizedImage(from: image, maxDimension: 1600) else {
+                DispatchQueue.main.async { self?.isPastingImage = false }
+                return
+            }
             DispatchQueue.main.async {
-                UIPasteboard.general.setItems([[UTType.jpeg.identifier: jpegData]], options: [:])
+                UIPasteboard.general.image = normalized
                 if self.isFirstResponder {
                     self.resignFirstResponder()
                 }
                 self.webView.evaluateJavaScript("window.__geminiFocusComposer && window.__geminiFocusComposer();") { [weak self] _, _ in
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                         guard let self = self else { return }
                         self.webView.becomeFirstResponder()
                         UIApplication.shared.sendAction(#selector(UIResponderStandardEditActions.paste(_:)), to: nil, from: nil, for: nil)
+                        self.isPastingImage = false
                     }
                 }
             }
@@ -675,7 +685,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         present(picker, animated: true)
     }
 
-    private func prepareJPEGData(from image: UIImage, maxDimension: CGFloat) -> Data? {
+    private func prepareNormalizedImage(from image: UIImage, maxDimension: CGFloat) -> UIImage? {
         let size = image.size
         guard size.width > 0, size.height > 0 else { return nil }
         let ratio = min(1.0, maxDimension / max(size.width, size.height))
@@ -686,16 +696,21 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         format.opaque = true
         format.preferredRange = .standard
         let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
-        let normalized = renderer.image { _ in
+        return renderer.image { _ in
             image.draw(in: CGRect(origin: .zero, size: targetSize))
         }
-        return normalized.jpegData(compressionQuality: 0.85)
     }
 
     func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
         let picked = (info[.editedImage] as? UIImage) ?? (info[.originalImage] as? UIImage)
+        if picked != nil {
+            isPastingImage = true
+        }
         picker.dismiss(animated: true) { [weak self] in
-            guard let self = self, let image = picked else { return }
+            guard let self = self, let image = picked else {
+                self?.isPastingImage = false
+                return
+            }
             self.pasteImageToGemini(image)
         }
     }
