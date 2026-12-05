@@ -1,48 +1,43 @@
-name: Build Gemini IPA
+name: GeminiApp
+options:
+  bundleIdPrefix: com.custom
+  deploymentTarget:
+    iOS: "14.0"
 
-on:
-  push:
-    branches: [ main, master ]
-  workflow_dispatch:
+packages:
+  libwebp-Xcode:
+    url: https://github.com/SDWebImage/libwebp-Xcode
+    from: "1.1.0"
 
-jobs:
-  build:
-    runs-on: macos-latest
-    steps:
-      - name: Checkout mã nguồn
-        uses: actions/checkout@v4
-
-      - name: Tạo App Icon Gemini
-        run: swift scripts/make_icon.swift
-
-      - name: Cài đặt XcodeGen
-        run: brew install xcodegen
-
-      - name: Tạo file .xcodeproj
-        run: xcodegen generate
-
-      - name: Biên dịch ứng dụng iOS (Unsigned)
-        run: |
-          xcodebuild \
-            -project GeminiApp.xcodeproj \
-            -scheme GeminiApp \
-            -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
-
-      - name: Đóng gói thành file .ipa
-        run: |
-          test -f build/Build/Products/Release-iphoneos/GeminiApp.app/GeminiApp
-          mkdir -p Payload
-          cp -r build/Build/Products/Release-iphoneos/GeminiApp.app Payload/
-          zip -r Gemini.ipa Payload
-          ls -lh Gemini.ipa
-
-      - name: Xuất file Gemini.ipa
-        uses: actions/upload-artifact@v4
-        with:
-          name: Gemini-IPA
-          path: Gemini.ipa
+targets:
+  GeminiApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      - path: Assets.xcassets
+    dependencies:
+      - package: libwebp-Xcode
+        product: libwebp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.custom.geminiwrapper
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        IPHONEOS_DEPLOYMENT_TARGET: "14.0"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Gemini
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSCameraUsageDescription: "Cần quyền Camera để chụp ảnh gửi cho Gemini."
+        NSPhotoLibraryUsageDescription: "Cần quyền Thư viện ảnh để chọn ảnh gửi cho Gemini."
+        NSPhotoLibraryAddUsageDescription: "Cần quyền lưu ảnh từ Gemini vào Thư viện."
+        NSMicrophoneUsageDescription: "Cần quyền Micro để dùng nhập giọng nói trên Gemini."
