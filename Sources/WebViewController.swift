@@ -13,14 +13,12 @@ private final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
-final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UIGestureRecognizerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate, PHPickerViewControllerDelegate, UIDocumentPickerDelegate {
+final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UIGestureRecognizerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate, PHPickerViewControllerDelegate {
     private var webView: WKWebView!
     private var popupWebView: WKWebView?
     private var popupContainer: UIView?
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
     private var isDarkBackground: Bool?
-    private var lastUploadDebugLog: String?
-    private var lastUploadAlertTime: Date = .distantPast
 
     private let quickActionStack = UIStackView()
     private var quickActionButtons: [UIButton] = []
@@ -47,7 +45,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         }
     }
 
-    // Vá hàm JS mới cho WebKit iOS 14/15 + đồng bộ màu thanh trạng thái ở main frame
+    // Vá hàm JS mới cho WebKit iOS cũ + đồng bộ màu nền + sửa carousel tràn viền + helper focus/paste
     private let injectScript = """
     (function() {
       if (!Array.prototype.at) {
@@ -233,7 +231,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         window.addEventListener('DOMContentLoaded', attachThemeObserver);
         window.addEventListener('load', attachThemeObserver);
 
-        // 1) Fix horizontal attachment carousel bị đẩy lệch trái trên iOS 15 WebKit (justify-content: center trên container overflow)
+        // Fix thanh carousel ngang của Gemini bị căn giữa tràn mép trái trên WebKit iOS 15
         var carouselRaf = 0;
         function fixOverflowCarousels() {
           if (!document.body) return;
@@ -301,381 +299,48 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         window.addEventListener('load', startCarouselObserver);
         document.addEventListener('click', function() { setTimeout(scheduleCarouselFix, 180); }, true);
 
-        // 2) Chặn cả <input type="file"> detached khỏi DOM + cầu nối Camera native Swift
-        function fileNeedsCameraFix(f, hasCapture) {
-          if (!f) return false;
-          var name = f.name || '';
-          return hasCapture || /^image(\\.[^.]*)?$/i.test(name) || !/\\.[a-z0-9]{2,5}$/i.test(name) ||
-            !f.type || f.type === 'image/heic' || f.type === 'image/heif' ||
-            f.type === 'application/octet-stream';
-        }
-
-        function normalizeCameraImage(f, idx) {
-          if (!fileNeedsCameraFix(f, true) && (!f.type || f.type.indexOf('image/') !== 0)) {
-            return Promise.resolve(f);
-          }
-          return new Promise(function(resolve) {
-            var settled = false;
-            var objUrl = null;
-            var timer = null;
-            function fallbackFile() {
-              if (settled) return;
-              settled = true;
-              if (timer) clearTimeout(timer);
-              if (objUrl) { try { URL.revokeObjectURL(objUrl); } catch (e) {} }
-              var base = (f.name || ('photo-' + Date.now() + '-' + idx)).replace(/\\.[^.]*$/, '');
-              if (!base || /^image$/i.test(base)) base = 'photo-' + Date.now() + (idx ? ('-' + idx) : '');
-              try {
-                resolve(new File([f], base + '.jpg', { type: 'image/jpeg', lastModified: f.lastModified || Date.now() }));
-              } catch (e) {
-                resolve(f);
-              }
+        window.__geminiFocusComposer = function() {
+          var el = document.querySelector('.ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], [contenteditable="true"], textarea');
+          if (!el) return false;
+          try {
+            el.focus();
+            if (el.isContentEditable && window.getSelection && document.createRange) {
+              var sel = window.getSelection();
+              var range = document.createRange();
+              range.selectNodeContents(el);
+              range.collapse(false);
+              sel.removeAllRanges();
+              sel.addRange(range);
             }
-            try {
-              objUrl = URL.createObjectURL(f);
-              var img = new Image();
-              timer = setTimeout(fallbackFile, 4000);
-              img.onload = function() {
-                if (settled) return;
-                try {
-                  var maxEdge = 2048;
-                  var w = img.naturalWidth || img.width;
-                  var h = img.naturalHeight || img.height;
-                  if (!w || !h) { fallbackFile(); return; }
-                  if (w > maxEdge || h > maxEdge) {
-                    if (w >= h) { h = Math.round(h * maxEdge / w); w = maxEdge; }
-                    else { w = Math.round(w * maxEdge / h); h = maxEdge; }
-                  }
-                  var canvas = document.createElement('canvas');
-                  canvas.width = w;
-                  canvas.height = h;
-                  var ctx = canvas.getContext('2d');
-                  if (!ctx) { fallbackFile(); return; }
-                  ctx.drawImage(img, 0, 0, w, h);
-                  canvas.toBlob(function(blob) {
-                    if (settled) return;
-                    if (!blob) { fallbackFile(); return; }
-                    settled = true;
-                    if (timer) clearTimeout(timer);
-                    try { URL.revokeObjectURL(objUrl); } catch (e) {}
-                    var fname = 'photo-' + Date.now() + (idx ? ('-' + idx) : '') + '.jpg';
-                    try {
-                      resolve(new File([blob], fname, { type: 'image/jpeg', lastModified: Date.now() }));
-                    } catch (e) {
-                      resolve(f);
-                    }
-                  }, 'image/jpeg', 0.9);
-                } catch (err) {
-                  fallbackFile();
-                }
-              };
-              img.onerror = fallbackFile;
-              img.src = objUrl;
-            } catch (err) {
-              fallbackFile();
-            }
-          });
-        }
-
-        function runWithNormalizedFiles(input, onReady) {
-          if (!input || !input.files || input.files.length === 0 || typeof DataTransfer === 'undefined') {
+            return true;
+          } catch (e) {
             return false;
           }
-          var origFiles = Array.prototype.slice.call(input.files);
-          var hasCap = input.hasAttribute('capture') || !!input.capture;
-          var needs = origFiles.some(function(f) { return fileNeedsCameraFix(f, hasCap); });
-          if (!needs) return false;
-          if (input.__hePending) return true;
-          input.__hePending = true;
-          Promise.all(origFiles.map(function(f, idx) {
-            return fileNeedsCameraFix(f, hasCap) ? normalizeCameraImage(f, idx) : Promise.resolve(f);
-          })).then(function(fixed) {
-            input.__hePending = false;
-            try {
-              var dt = new DataTransfer();
-              fixed.forEach(function(rf) { dt.items.add(rf); });
-              input.files = dt.files;
-            } catch (err) {}
-            input.__heBypass = true;
-            setTimeout(function() { input.__heBypass = false; }, 0);
-            if (typeof onReady === 'function') onReady();
-          });
-          return true;
-        }
-
-        var origInputClick = HTMLInputElement.prototype.click;
-        HTMLInputElement.prototype.click = function() {
-          if (this.type === 'file') {
-            window.__geminiLastFileInput = this;
-            if (typeof this.onchange === 'function' && !this.onchange.__heWrapped) {
-              var origOnChange = this.onchange;
-              var wrappedOnChange = function(ev) {
-                var inp = this;
-                if (inp.__heBypass) return origOnChange.call(this, ev);
-                if (runWithNormalizedFiles(inp, function() {
-                  inp.dispatchEvent(new Event('change', { bubbles: true }));
-                })) {
-                  if (ev && typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
-                  return;
-                }
-                return origOnChange.call(this, ev);
-              };
-              wrappedOnChange.__heWrapped = true;
-              this.onchange = wrappedOnChange;
-            }
-            if ((this.hasAttribute('capture') || this.capture) &&
-                window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nativeCamera) {
-              window.webkit.messageHandlers.nativeCamera.postMessage('open');
-              return;
-            }
-          }
-          return origInputClick.apply(this, arguments);
         };
 
-        if (typeof WeakMap !== 'undefined') {
-          var listenerMap = new WeakMap();
-          var cancelMap = new WeakMap();
-          var origAdd = EventTarget.prototype.addEventListener;
-          var origRemove = EventTarget.prototype.removeEventListener;
-          EventTarget.prototype.addEventListener = function(type, listener, options) {
-            if (this instanceof HTMLInputElement && typeof listener === 'function') {
-              if (type === 'change') {
-                if (this.type === 'file') {
-                  window.__geminiLastFileInput = this;
-                }
-                var wrapped = listenerMap.get(listener);
-                if (!wrapped) {
-                  wrapped = function(ev) {
-                    var inp = this;
-                    if (!inp || inp.type !== 'file' || inp.__heBypass) {
-                      return listener.call(this, ev);
-                    }
-                    if (runWithNormalizedFiles(inp, function() {
-                      inp.dispatchEvent(new Event('change', { bubbles: true }));
-                    })) {
-                      if (ev && typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
-                      return;
-                    }
-                    return listener.call(this, ev);
-                  };
-                  listenerMap.set(listener, wrapped);
-                }
-                return origAdd.call(this, type, wrapped, options);
-              }
-              if (type === 'cancel') {
-                var wrappedCancel = cancelMap.get(listener);
-                if (!wrappedCancel) {
-                  wrappedCancel = function(ev) {
-                    if (window.__geminiCameraHijack) {
-                      if (ev && typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
-                      return;
-                    }
-                    return listener.call(this, ev);
-                  };
-                  cancelMap.set(listener, wrappedCancel);
-                }
-                return origAdd.call(this, type, wrappedCancel, options);
-              }
-            }
-            return origAdd.call(this, type, listener, options);
-          };
-          EventTarget.prototype.removeEventListener = function(type, listener, options) {
-            if (this instanceof HTMLInputElement && typeof listener === 'function') {
-              if (type === 'change') {
-                var wrapped = listenerMap.get(listener);
-                if (wrapped) return origRemove.call(this, type, wrapped, options);
-              } else if (type === 'cancel') {
-                var wrappedCancel = cancelMap.get(listener);
-                if (wrappedCancel) return origRemove.call(this, type, wrappedCancel, options);
-              }
-            }
-            return origRemove.call(this, type, listener, options);
-          };
-        }
-
-        document.addEventListener('click', function(e) {
-          var t = e && e.target;
-          if (!t) return;
-          var fileInp = null;
-          if (t.tagName === 'INPUT' && t.type === 'file') {
-            fileInp = t;
-          } else if (t.closest) {
-            var lbl = t.closest('label');
-            if (lbl && lbl.control && lbl.control.tagName === 'INPUT' && lbl.control.type === 'file') {
-              fileInp = lbl.control;
+        window.__geminiOpenWebFiles = function() {
+          var selectors = [
+            'button[aria-label*="Add"]',
+            'button[aria-label*="Upload"]',
+            'button[aria-label*="file"]',
+            'button[aria-label*="Thêm"]',
+            'button[aria-label*="Tải"]',
+            'button[mattooltip*="Add"]',
+            '.upload-card-button'
+          ];
+          for (var i = 0; i < selectors.length; i++) {
+            var btn = document.querySelector(selectors[i]);
+            if (btn) {
+              btn.click();
+              return true;
             }
           }
-          if (fileInp) {
-            window.__geminiLastFileInput = fileInp;
-            if ((fileInp.hasAttribute('capture') || fileInp.capture) &&
-                window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nativeCamera) {
-              e.preventDefault();
-              e.stopImmediatePropagation();
-              window.webkit.messageHandlers.nativeCamera.postMessage('open');
-            }
+          var inp = document.querySelector('input[type="file"]');
+          if (inp) {
+            inp.click();
+            return true;
           }
-        }, true);
-
-        function recordAttachInfo(file, route) {
-          try {
-            window.__geminiLastAttachInfo = {
-              name: (file && file.name) ? file.name : 'unknown',
-              type: (file && file.type) ? file.type : 'none',
-              size: (file && typeof file.size === 'number') ? file.size : -1,
-              route: route || 'unknown',
-              ts: Date.now()
-            };
-          } catch (e) {}
-        }
-
-        function reportUploadIssue(kind, detail) {
-          try {
-            var info = window.__geminiLastAttachInfo;
-            if (!info || (Date.now() - info.ts) > 12000) return;
-            var msg = kind + ' | ' + detail + ' | file=' + info.name + ' (' + info.type + ', ' + info.size + 'B, via=' + info.route + ')';
-            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.uploadDebug) {
-              window.webkit.messageHandlers.uploadDebug.postMessage(msg);
-            }
-          } catch (e) {}
-        }
-
-        if (typeof window.fetch === 'function' && !window.fetch.__heObserved) {
-          var origFetch = window.fetch;
-          var wrappedFetch = function(input, init) {
-            var reqUrl = (typeof input === 'string') ? input : ((input && input.url) ? input.url : '');
-            return origFetch.apply(this, arguments).then(function(res) {
-              if (res && res.status >= 400) {
-                reportUploadIssue('HTTP ' + res.status, String(reqUrl).slice(0, 160));
-              }
-              return res;
-            }, function(err) {
-              reportUploadIssue('FETCH-ERR', ((err && err.message) ? err.message : String(err)) + ' @ ' + String(reqUrl).slice(0, 140));
-              throw err;
-            });
-          };
-          wrappedFetch.__heObserved = true;
-          window.fetch = wrappedFetch;
-        }
-
-        if (typeof XMLHttpRequest !== 'undefined' && !XMLHttpRequest.prototype.__heObserved) {
-          XMLHttpRequest.prototype.__heObserved = true;
-          var origXhrOpen = XMLHttpRequest.prototype.open;
-          var origXhrSend = XMLHttpRequest.prototype.send;
-          XMLHttpRequest.prototype.open = function(method, url) {
-            this.__heUrl = url ? String(url) : '';
-            return origXhrOpen.apply(this, arguments);
-          };
-          XMLHttpRequest.prototype.send = function() {
-            var xhr = this;
-            if (!xhr.__heHooked) {
-              xhr.__heHooked = true;
-              xhr.addEventListener('load', function() {
-                if (xhr.status >= 400) {
-                  reportUploadIssue('XHR ' + xhr.status, String(xhr.__heUrl || '').slice(0, 160));
-                }
-              });
-              xhr.addEventListener('error', function() {
-                reportUploadIssue('XHR-ERR', String(xhr.__heUrl || '').slice(0, 160));
-              });
-            }
-            return origXhrSend.apply(this, arguments);
-          };
-        }
-
-        window.addEventListener('error', function(ev) {
-          var msg = (ev && ev.message) ? ev.message : 'JS error';
-          reportUploadIssue('JS-ERR', msg);
-        });
-        window.addEventListener('unhandledrejection', function(ev) {
-          var r = ev && ev.reason;
-          var msg = (r && r.message) ? r.message : String(r || 'rejection');
-          reportUploadIssue('PROMISE-ERR', msg);
-        });
-
-        document.addEventListener('change', function(e) {
-          var input = e && e.target;
-          if (!input || input.tagName !== 'INPUT' || input.type !== 'file') return;
-          if (input.files && input.files.length > 0 && !input.__heBypass) {
-            recordAttachInfo(input.files[0], 'dom-change');
-          }
-          if (input.__heBypass) return;
-          if (runWithNormalizedFiles(input, function() {
-            if (input.files && input.files.length > 0) recordAttachInfo(input.files[0], 'dom-normalized');
-            input.dispatchEvent(new Event('change', { bubbles: true }));
-          })) {
-            e.stopImmediatePropagation();
-            e.preventDefault();
-          }
-        }, true);
-
-        window.__geminiReceiveNativeFile = function(b64, filename, mimeType) {
-          window.__geminiCameraHijack = false;
-          try {
-            var bin = atob(b64);
-            var bytes = new Uint8Array(bin.length);
-            for (var i = 0; i < bin.length; i++) {
-              bytes[i] = bin.charCodeAt(i);
-            }
-            var safeName = filename || ('file-' + Date.now() + '.bin');
-            var safeMime = mimeType || 'application/octet-stream';
-            var file = new File([bytes], safeName, {
-              type: safeMime,
-              lastModified: Date.now()
-            });
-            var dt = new DataTransfer();
-            dt.items.add(file);
-
-            var inp = window.__geminiLastFileInput || document.querySelector('input[type="file"]');
-            if (inp) {
-              recordAttachInfo(file, 'native-input');
-              inp.files = dt.files;
-              inp.__heBypass = true;
-              setTimeout(function() { inp.__heBypass = false; }, 0);
-              inp.dispatchEvent(new Event('change', { bubbles: true }));
-              window.__geminiLastFileInput = null;
-              return 'input';
-            }
-
-            var composer = document.querySelector('.ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], [contenteditable="true"], textarea');
-            if (composer) {
-              composer.focus();
-              if (typeof ClipboardEvent !== 'undefined') {
-                try {
-                  recordAttachInfo(file, 'native-paste');
-                  var pasteEv = new ClipboardEvent('paste', {
-                    bubbles: true,
-                    cancelable: true,
-                    clipboardData: dt
-                  });
-                  if (!pasteEv.clipboardData || !pasteEv.clipboardData.files || pasteEv.clipboardData.files.length === 0) {
-                    try { Object.defineProperty(pasteEv, 'clipboardData', { value: dt }); } catch (err) {}
-                  }
-                  composer.dispatchEvent(pasteEv);
-                  return 'paste';
-                } catch (pasteErr) {}
-              }
-              if (typeof DragEvent !== 'undefined') {
-                recordAttachInfo(file, 'native-drop');
-                var dropEv = new DragEvent('drop', {
-                  bubbles: true,
-                  cancelable: true,
-                  dataTransfer: dt
-                });
-                if (!dropEv.dataTransfer || !dropEv.dataTransfer.files || dropEv.dataTransfer.files.length === 0) {
-                  try { Object.defineProperty(dropEv, 'dataTransfer', { value: dt }); } catch (err) {}
-                }
-                composer.dispatchEvent(dropEv);
-                return 'drop';
-              }
-            }
-            return 'none';
-          } catch (e) {
-            return 'error';
-          }
-        };
-
-        window.__geminiReceiveCameraPhoto = function(b64) {
-          return window.__geminiReceiveNativeFile(b64, 'IMG_' + Date.now() + '.jpg', 'image/jpeg');
+          return false;
         };
       }
     })();
@@ -694,8 +359,6 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         NotificationCenter.default.removeObserver(self)
         progressObservation?.invalidate()
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "themeColor")
-        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nativeCamera")
-        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "uploadDebug")
     }
 
     override func viewDidLoad() {
@@ -729,14 +392,6 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
     override func present(_ viewControllerToPresent: UIViewController, animated flag: Bool, completion: (() -> Void)? = nil) {
         if let picker = viewControllerToPresent as? UIImagePickerController, picker.sourceType == .camera {
-            if picker.delegate !== self {
-                webView.evaluateJavaScript("window.__geminiCameraHijack = true;", completionHandler: nil)
-                picker.delegate?.imagePickerControllerDidCancel?(picker)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                    self?.presentNativeCamera()
-                }
-                return
-            }
             picker.modalPresentationStyle = .fullScreen
         }
         super.present(viewControllerToPresent, animated: flag, completion: completion)
@@ -754,8 +409,6 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         let script = WKUserScript(source: injectScript, injectionTime: .atDocumentStart, forMainFrameOnly: false)
         config.userContentController.addUserScript(script)
         config.userContentController.add(WeakScriptHandler(self), name: "themeColor")
-        config.userContentController.add(WeakScriptHandler(self), name: "nativeCamera")
-        config.userContentController.add(WeakScriptHandler(self), name: "uploadDebug")
 
         webView = WKWebView(frame: .zero, configuration: config)
         webView.translatesAutoresizingMaskIntoConstraints = false
@@ -824,7 +477,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
         let photoBtn = makeCircleButton(symbol: "photo", diameter: 40, label: "Chọn ảnh", action: #selector(handleQuickPhotoTap))
         let camBtn = makeCircleButton(symbol: "camera", diameter: 40, label: "Chụp ảnh", action: #selector(handleQuickCameraTap))
-        let fileBtn = makeCircleButton(symbol: "doc", diameter: 40, label: "Chọn tệp", action: #selector(handleQuickFileTap))
+        let fileBtn = makeCircleButton(symbol: "doc", diameter: 40, label: "Mở menu tệp", action: #selector(handleQuickFileTap))
         let menuBtn = makeCircleButton(symbol: "ellipsis", diameter: 40, label: "Menu", action: #selector(openMenu))
         quickActionButtons = [photoBtn, camBtn, fileBtn, menuBtn]
 
@@ -930,7 +583,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     }
 
     @objc private func handleQuickFileTap() {
-        presentNativeDocumentPicker()
+        webView.evaluateJavaScript("window.__geminiOpenWebFiles && window.__geminiOpenWebFiles();", completionHandler: nil)
     }
 
     // Chạm 2 ngón tay 2 lần để mở menu ẩn
@@ -953,29 +606,9 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         webView.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 30))
     }
 
-    // MARK: - Đồng bộ màu nền thanh trạng thái & Camera Native Bridge
+    // MARK: - Đồng bộ màu nền thanh trạng thái & Pasteboard Image Pipeline
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        if message.name == "nativeCamera" {
-            DispatchQueue.main.async { [weak self] in
-                self?.presentNativeCamera()
-            }
-            return
-        }
-        if message.name == "uploadDebug", let debugMsg = message.body as? String {
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                self.lastUploadDebugLog = debugMsg
-                let now = Date()
-                if now.timeIntervalSince(self.lastUploadAlertTime) >= 5.0, self.presentedViewController == nil {
-                    self.lastUploadAlertTime = now
-                    let alert = UIAlertController(title: "Chi tiết lỗi tải ảnh", message: debugMsg, preferredStyle: .alert)
-                    alert.addAction(UIAlertAction(title: "OK", style: .default))
-                    self.present(alert, animated: true)
-                }
-            }
-            return
-        }
         guard message.name == "themeColor", let rgbString = message.body as? String else { return }
         if let parsed = parseRGB(rgbString) {
             DispatchQueue.main.async { [weak self] in
@@ -988,16 +621,22 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         }
     }
 
-    private func sendNativeFileToWeb(data: Data, filename: String, mimeType: String) {
-        let b64 = data.base64EncodedString()
-        DispatchQueue.main.async { [weak self] in
-            self?.webView.callAsyncJavaScript(
-                "return window.__geminiReceiveNativeFile ? window.__geminiReceiveNativeFile(b64, name, mime) : 'missing';",
-                arguments: ["b64": b64, "name": filename, "mime": mimeType],
-                in: nil,
-                in: .page,
-                completionHandler: nil
-            )
+    private func pasteImageToGemini(_ image: UIImage) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self, let jpegData = self.prepareJPEGData(from: image, maxDimension: 1600) else { return }
+            DispatchQueue.main.async {
+                UIPasteboard.general.setItems([[UTType.jpeg.identifier: jpegData]], options: [:])
+                if self.isFirstResponder {
+                    self.resignFirstResponder()
+                }
+                self.webView.evaluateJavaScript("window.__geminiFocusComposer && window.__geminiFocusComposer();") { [weak self] _, _ in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        guard let self = self else { return }
+                        self.webView.becomeFirstResponder()
+                        UIApplication.shared.sendAction(#selector(UIResponderStandardEditActions.paste(_:)), to: nil, from: nil, for: nil)
+                    }
+                }
+            }
         }
     }
 
@@ -1016,53 +655,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         guard let provider = results.first?.itemProvider, provider.canLoadObject(ofClass: UIImage.self) else { return }
         provider.loadObject(ofClass: UIImage.self) { [weak self] object, _ in
             guard let self = self, let image = object as? UIImage else { return }
-            DispatchQueue.global(qos: .userInitiated).async {
-                guard let data = self.prepareJPEGData(from: image, maxDimension: 1600) else { return }
-                let fname = "IMG_\(Int(Date().timeIntervalSince1970 * 1000)).jpg"
-                self.sendNativeFileToWeb(data: data, filename: fname, mimeType: "image/jpeg")
-            }
-        }
-    }
-
-    private func presentNativeDocumentPicker() {
-        guard presentedViewController == nil else { return }
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
-        picker.allowsMultipleSelection = false
-        picker.delegate = self
-        present(picker, animated: true)
-    }
-
-    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        guard let url = urls.first else { return }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer {
-                if accessed { url.stopAccessingSecurityScopedResource() }
-            }
-            let maxBytes = 15 * 1024 * 1024
-            if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, fileSize > maxBytes {
-                DispatchQueue.main.async {
-                    guard self.presentedViewController == nil else { return }
-                    let alert = UIAlertController(title: "Tệp quá lớn", message: "Vui lòng chọn tệp nhỏ hơn 15 MB.", preferredStyle: .alert)
-                    alert.addAction(UIAlertAction(title: "OK", style: .default))
-                    self.present(alert, animated: true)
-                }
-                return
-            }
-            guard let data = try? Data(contentsOf: url) else { return }
-            if data.count > maxBytes {
-                DispatchQueue.main.async {
-                    guard self.presentedViewController == nil else { return }
-                    let alert = UIAlertController(title: "Tệp quá lớn", message: "Vui lòng chọn tệp nhỏ hơn 15 MB.", preferredStyle: .alert)
-                    alert.addAction(UIAlertAction(title: "OK", style: .default))
-                    self.present(alert, animated: true)
-                }
-                return
-            }
-            let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-            let fname = url.lastPathComponent.isEmpty ? "file-\(Int(Date().timeIntervalSince1970 * 1000))" : url.lastPathComponent
-            self.sendNativeFileToWeb(data: data, filename: fname, mimeType: mime)
+            self.pasteImageToGemini(image)
         }
     }
 
@@ -1103,18 +696,12 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         let picked = (info[.editedImage] as? UIImage) ?? (info[.originalImage] as? UIImage)
         picker.dismiss(animated: true) { [weak self] in
             guard let self = self, let image = picked else { return }
-            DispatchQueue.global(qos: .userInitiated).async {
-                guard let data = self.prepareJPEGData(from: image, maxDimension: 1600) else { return }
-                let fname = "IMG_\(Int(Date().timeIntervalSince1970 * 1000)).jpg"
-                self.sendNativeFileToWeb(data: data, filename: fname, mimeType: "image/jpeg")
-            }
+            self.pasteImageToGemini(image)
         }
     }
 
     func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
-        picker.dismiss(animated: true) { [weak self] in
-            self?.webView.evaluateJavaScript("window.__geminiCameraHijack = false;", completionHandler: nil)
-        }
+        picker.dismiss(animated: true)
     }
 
     private func parseRGB(_ text: String) -> (color: UIColor, isDark: Bool)? {
@@ -1138,14 +725,6 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
         sheet.addAction(UIAlertAction(title: "Chụp ảnh gửi Gemini", style: .default) { [weak self] _ in
             self?.presentNativeCamera()
-        })
-
-        sheet.addAction(UIAlertAction(title: "Xem log lỗi upload", style: .default) { [weak self] _ in
-            guard let self = self else { return }
-            let msg = self.lastUploadDebugLog ?? "Chưa ghi nhận lỗi upload nào."
-            let alert = UIAlertController(title: "Log upload gần nhất", message: msg, preferredStyle: .alert)
-            alert.addAction(UIAlertAction(title: "OK", style: .default))
-            self.present(alert, animated: true)
         })
 
         sheet.addAction(UIAlertAction(title: "Trang chủ Gemini", style: .default) { [weak self] _ in
