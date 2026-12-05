@@ -11,7 +11,7 @@ private final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
-final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UIGestureRecognizerDelegate {
+final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UIGestureRecognizerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
     private var webView: WKWebView!
     private var popupWebView: WKWebView?
     private var popupContainer: UIView?
@@ -180,11 +180,85 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         window.addEventListener('DOMContentLoaded', attachThemeObserver);
         window.addEventListener('load', attachThemeObserver);
 
-        function normalizeCameraImage(f, idx) {
-          var needs = !/\\.[a-z0-9]{2,5}$/i.test(f.name) ||
+        // 1) Fix horizontal attachment carousel bị đẩy lệch trái trên iOS 15 WebKit (justify-content: center trên container overflow)
+        var carouselRaf = 0;
+        function fixOverflowCarousels() {
+          if (!document.body) return;
+          var nodes = document.querySelectorAll('div, ul, nav');
+          for (var i = 0; i < nodes.length; i++) {
+            var el = nodes[i];
+            if (!el || el.children.length < 1) continue;
+            var h = el.clientHeight;
+            if (h < 40 || h > 240) continue;
+            var cs = window.getComputedStyle(el);
+            var ox = cs.overflowX;
+            if (ox !== 'auto' && ox !== 'scroll' && ox !== 'overlay') continue;
+            if (el.scrollWidth <= el.clientWidth + 4) continue;
+
+            var disp = cs.display || '';
+            var jc = cs.justifyContent || '';
+            var fixedAny = false;
+            if ((disp.indexOf('flex') !== -1 || disp.indexOf('grid') !== -1) &&
+                (jc === 'center' || jc === 'space-around' || jc === 'space-evenly')) {
+              el.style.setProperty('justify-content', disp.indexOf('grid') !== -1 ? 'start' : 'flex-start', 'important');
+              fixedAny = true;
+            } else if (el.children.length === 1) {
+              var fc = el.children[0];
+              var fcs = window.getComputedStyle(fc);
+              var fdisp = fcs.display || '';
+              var fjc = fcs.justifyContent || '';
+              if ((fdisp.indexOf('flex') !== -1 || fdisp.indexOf('grid') !== -1) &&
+                  (fjc === 'center' || fjc === 'space-around' || fjc === 'space-evenly')) {
+                fc.style.setProperty('justify-content', fdisp.indexOf('grid') !== -1 ? 'start' : 'flex-start', 'important');
+                fixedAny = true;
+              }
+            }
+            if (fixedAny) {
+              el.style.webkitOverflowScrolling = 'touch';
+              if (!el.__heCarouselFixed) {
+                el.__heCarouselFixed = true;
+                el.scrollLeft = 0;
+              }
+            }
+          }
+        }
+        function scheduleCarouselFix() {
+          if (carouselRaf) return;
+          carouselRaf = requestAnimationFrame(function() {
+            carouselRaf = 0;
+            fixOverflowCarousels();
+          });
+        }
+        function startCarouselObserver() {
+          scheduleCarouselFix();
+          if (typeof MutationObserver === 'undefined' || !document.body || document.body.__heCarouselObs) return;
+          document.body.__heCarouselObs = true;
+          var mo = new MutationObserver(function(muts) {
+            for (var i = 0; i < muts.length; i++) {
+              if (muts[i].addedNodes && muts[i].addedNodes.length > 0) {
+                scheduleCarouselFix();
+                setTimeout(scheduleCarouselFix, 160);
+                break;
+              }
+            }
+          });
+          mo.observe(document.body, { childList: true, subtree: true });
+        }
+        window.addEventListener('DOMContentLoaded', startCarouselObserver);
+        window.addEventListener('load', startCarouselObserver);
+        document.addEventListener('click', function() { setTimeout(scheduleCarouselFix, 180); }, true);
+
+        // 2) Chặn cả <input type="file"> detached khỏi DOM + cầu nối Camera native Swift
+        function fileNeedsCameraFix(f, hasCapture) {
+          if (!f) return false;
+          var name = f.name || '';
+          return hasCapture || /^image(\\.[^.]*)?$/i.test(name) || !/\\.[a-z0-9]{2,5}$/i.test(name) ||
             !f.type || f.type === 'image/heic' || f.type === 'image/heif' ||
             f.type === 'application/octet-stream';
-          if (!needs && (!f.type || f.type.indexOf('image/') !== 0)) {
+        }
+
+        function normalizeCameraImage(f, idx) {
+          if (!fileNeedsCameraFix(f, true) && (!f.type || f.type.indexOf('image/') !== 0)) {
             return Promise.resolve(f);
           }
           return new Promise(function(resolve) {
@@ -197,7 +271,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
               if (timer) clearTimeout(timer);
               if (objUrl) { try { URL.revokeObjectURL(objUrl); } catch (e) {} }
               var base = (f.name || ('photo-' + Date.now() + '-' + idx)).replace(/\\.[^.]*$/, '');
-              if (!base) base = 'photo-' + Date.now() + '-' + idx;
+              if (!base || /^image$/i.test(base)) base = 'photo-' + Date.now() + (idx ? ('-' + idx) : '');
               try {
                 resolve(new File([f], base + '.jpg', { type: 'image/jpeg', lastModified: f.lastModified || Date.now() }));
               } catch (e) {
@@ -250,40 +324,149 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
           });
         }
 
-        document.addEventListener('change', function(e) {
-          var input = e && e.target;
-          if (!input || input.tagName !== 'INPUT' || input.type !== 'file') return;
-          if (input.__heSkip) {
-            input.__heSkip = false;
-            return;
+        function runWithNormalizedFiles(input, onReady) {
+          if (!input || !input.files || input.files.length === 0 || typeof DataTransfer === 'undefined') {
+            return false;
           }
-          if (!input.files || input.files.length === 0 || typeof DataTransfer === 'undefined') return;
           var origFiles = Array.prototype.slice.call(input.files);
-          var hasCapture = input.hasAttribute('capture');
-          var needsFix = hasCapture || origFiles.some(function(f) {
-            return !/\\.[a-z0-9]{2,5}$/i.test(f.name) ||
-              !f.type || f.type === 'image/heic' || f.type === 'image/heif' ||
-              f.type === 'application/octet-stream';
-          });
-          if (!needsFix) return;
-
-          e.stopImmediatePropagation();
-          e.preventDefault();
+          var hasCap = input.hasAttribute('capture') || !!input.capture;
+          var needs = origFiles.some(function(f) { return fileNeedsCameraFix(f, hasCap); });
+          if (!needs) return false;
+          if (input.__hePending) return true;
+          input.__hePending = true;
           Promise.all(origFiles.map(function(f, idx) {
-            var fileNeeds = hasCapture || !/\\.[a-z0-9]{2,5}$/i.test(f.name) ||
-              !f.type || f.type === 'image/heic' || f.type === 'image/heif' ||
-              f.type === 'application/octet-stream';
-            return fileNeeds ? normalizeCameraImage(f, idx) : Promise.resolve(f);
-          })).then(function(fixedFiles) {
+            return fileNeedsCameraFix(f, hasCap) ? normalizeCameraImage(f, idx) : Promise.resolve(f);
+          })).then(function(fixed) {
+            input.__hePending = false;
             try {
               var dt = new DataTransfer();
-              fixedFiles.forEach(function(rf) { dt.items.add(rf); });
+              fixed.forEach(function(rf) { dt.items.add(rf); });
               input.files = dt.files;
             } catch (err) {}
-            input.__heSkip = true;
-            input.dispatchEvent(new Event('change', { bubbles: true }));
+            input.__heBypass = true;
+            setTimeout(function() { input.__heBypass = false; }, 0);
+            if (typeof onReady === 'function') onReady();
           });
+          return true;
+        }
+
+        var origInputClick = HTMLInputElement.prototype.click;
+        HTMLInputElement.prototype.click = function() {
+          if (this.type === 'file') {
+            window.__geminiLastFileInput = this;
+            if (typeof this.onchange === 'function' && !this.onchange.__heWrapped) {
+              var origOnChange = this.onchange;
+              var wrappedOnChange = function(ev) {
+                var inp = this;
+                if (inp.__heBypass) return origOnChange.call(this, ev);
+                if (runWithNormalizedFiles(inp, function() {
+                  inp.dispatchEvent(new Event('change', { bubbles: true }));
+                })) {
+                  if (ev && typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+                  return;
+                }
+                return origOnChange.call(this, ev);
+              };
+              wrappedOnChange.__heWrapped = true;
+              this.onchange = wrappedOnChange;
+            }
+            if ((this.hasAttribute('capture') || this.capture) &&
+                window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nativeCamera) {
+              window.webkit.messageHandlers.nativeCamera.postMessage('open');
+              return;
+            }
+          }
+          return origInputClick.apply(this, arguments);
+        };
+
+        if (typeof WeakMap !== 'undefined') {
+          var listenerMap = new WeakMap();
+          var origAdd = EventTarget.prototype.addEventListener;
+          var origRemove = EventTarget.prototype.removeEventListener;
+          EventTarget.prototype.addEventListener = function(type, listener, options) {
+            if (type === 'change' && this instanceof HTMLInputElement && typeof listener === 'function') {
+              var wrapped = listenerMap.get(listener);
+              if (!wrapped) {
+                wrapped = function(ev) {
+                  var inp = this;
+                  if (!inp || inp.type !== 'file' || inp.__heBypass) {
+                    return listener.call(this, ev);
+                  }
+                  if (runWithNormalizedFiles(inp, function() {
+                    inp.dispatchEvent(new Event('change', { bubbles: true }));
+                  })) {
+                    if (ev && typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+                    return;
+                  }
+                  return listener.call(this, ev);
+                };
+                listenerMap.set(listener, wrapped);
+              }
+              return origAdd.call(this, type, wrapped, options);
+            }
+            return origAdd.call(this, type, listener, options);
+          };
+          EventTarget.prototype.removeEventListener = function(type, listener, options) {
+            if (type === 'change' && this instanceof HTMLInputElement && typeof listener === 'function') {
+              var wrapped = listenerMap.get(listener);
+              if (wrapped) return origRemove.call(this, type, wrapped, options);
+            }
+            return origRemove.call(this, type, listener, options);
+          };
+        }
+
+        document.addEventListener('change', function(e) {
+          var input = e && e.target;
+          if (!input || input.tagName !== 'INPUT' || input.type !== 'file' || input.__heBypass) return;
+          if (runWithNormalizedFiles(input, function() {
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+          })) {
+            e.stopImmediatePropagation();
+            e.preventDefault();
+          }
         }, true);
+
+        window.__geminiReceiveCameraPhoto = function(b64) {
+          try {
+            var bin = atob(b64);
+            var bytes = new Uint8Array(bin.length);
+            for (var i = 0; i < bin.length; i++) {
+              bytes[i] = bin.charCodeAt(i);
+            }
+            var file = new File([bytes], 'camera-' + Date.now() + '.jpg', {
+              type: 'image/jpeg',
+              lastModified: Date.now()
+            });
+            var dt = new DataTransfer();
+            dt.items.add(file);
+
+            var inp = window.__geminiLastFileInput || document.querySelector('input[type="file"]');
+            if (inp) {
+              inp.files = dt.files;
+              inp.__heBypass = true;
+              setTimeout(function() { inp.__heBypass = false; }, 0);
+              inp.dispatchEvent(new Event('input', { bubbles: true }));
+              inp.dispatchEvent(new Event('change', { bubbles: true }));
+              window.__geminiLastFileInput = null;
+              return 'input';
+            }
+
+            var composer = document.querySelector('[contenteditable="true"], textarea, .ql-editor');
+            if (composer && typeof ClipboardEvent !== 'undefined') {
+              composer.focus();
+              var pasteEv = new ClipboardEvent('paste', {
+                bubbles: true,
+                cancelable: true,
+                clipboardData: dt
+              });
+              composer.dispatchEvent(pasteEv);
+              return 'paste';
+            }
+            return 'none';
+          } catch (e) {
+            return 'error';
+          }
+        };
       }
     })();
     """
@@ -300,6 +483,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     deinit {
         progressObservation?.invalidate()
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "themeColor")
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nativeCamera")
     }
 
     override func viewDidLoad() {
@@ -342,6 +526,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         let script = WKUserScript(source: injectScript, injectionTime: .atDocumentStart, forMainFrameOnly: false)
         config.userContentController.addUserScript(script)
         config.userContentController.add(WeakScriptHandler(self), name: "themeColor")
+        config.userContentController.add(WeakScriptHandler(self), name: "nativeCamera")
 
         webView = WKWebView(frame: .zero, configuration: config)
         webView.translatesAutoresizingMaskIntoConstraints = false
@@ -404,9 +589,15 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         webView.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 30))
     }
 
-    // MARK: - Đồng bộ màu nền thanh trạng thái
+    // MARK: - Đồng bộ màu nền thanh trạng thái & Camera Native Bridge
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "nativeCamera" {
+            DispatchQueue.main.async { [weak self] in
+                self?.presentNativeCamera()
+            }
+            return
+        }
         guard message.name == "themeColor", let rgbString = message.body as? String else { return }
         if let parsed = parseRGB(rgbString) {
             DispatchQueue.main.async { [weak self] in
@@ -416,6 +607,56 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
                 self.setNeedsStatusBarAppearanceUpdate()
             }
         }
+    }
+
+    private func presentNativeCamera() {
+        guard presentedViewController == nil else { return }
+        guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+            let alert = UIAlertController(title: "Không có Camera", message: "Thiết bị không hỗ trợ chụp ảnh.", preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            present(alert, animated: true)
+            return
+        }
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.mediaTypes = ["public.image"]
+        picker.modalPresentationStyle = .fullScreen
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    private func prepareJPEGData(from image: UIImage, maxDimension: CGFloat) -> Data? {
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { return nil }
+        let ratio = min(1.0, maxDimension / max(size.width, size.height))
+        let targetSize = CGSize(width: floor(size.width * ratio), height: floor(size.height * ratio))
+
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+        let normalized = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+        return normalized.jpegData(compressionQuality: 0.88)
+    }
+
+    func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+        let picked = (info[.editedImage] as? UIImage) ?? (info[.originalImage] as? UIImage)
+        picker.dismiss(animated: true) { [weak self] in
+            guard let self = self, let image = picked else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let data = self.prepareJPEGData(from: image, maxDimension: 2048) else { return }
+                let b64 = data.base64EncodedString()
+                DispatchQueue.main.async {
+                    self.webView.evaluateJavaScript("window.__geminiReceiveCameraPhoto('\(b64)')", completionHandler: nil)
+                }
+            }
+        }
+    }
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        picker.dismiss(animated: true)
     }
 
     private func parseRGB(_ text: String) -> (color: UIColor, isDark: Bool)? {
@@ -436,6 +677,10 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     @objc private func openMenu() {
         guard presentedViewController == nil else { return }
         let sheet = UIAlertController(title: "Gemini", message: "Mẹo: Lắc máy hoặc chạm 2 ngón 2 lần để mở menu này", preferredStyle: .actionSheet)
+
+        sheet.addAction(UIAlertAction(title: "Chụp ảnh gửi Gemini", style: .default) { [weak self] _ in
+            self?.presentNativeCamera()
+        })
 
         sheet.addAction(UIAlertAction(title: "Trang chủ Gemini", style: .default) { [weak self] _ in
             guard let self = self else { return }
