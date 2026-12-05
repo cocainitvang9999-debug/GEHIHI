@@ -1,5 +1,7 @@
 import UIKit
 import WebKit
+import PhotosUI
+import UniformTypeIdentifiers
 
 private final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
     weak var delegate: WKScriptMessageHandler?
@@ -11,12 +13,17 @@ private final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
-final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UIGestureRecognizerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UIGestureRecognizerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate, PHPickerViewControllerDelegate, UIDocumentPickerDelegate {
     private var webView: WKWebView!
     private var popupWebView: WKWebView?
     private var popupContainer: UIView?
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
     private var isDarkBackground: Bool?
+
+    private let quickActionStack = UIStackView()
+    private var quickActionButtons: [UIButton] = []
+    private let quickActionToggleButton = UIButton(type: .system)
+    private var isQuickBarExpanded = true
 
     private let progressView = UIProgressView(progressViewStyle: .bar)
     private var progressObservation: NSKeyValueObservation?
@@ -381,39 +388,87 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
         if (typeof WeakMap !== 'undefined') {
           var listenerMap = new WeakMap();
+          var cancelMap = new WeakMap();
           var origAdd = EventTarget.prototype.addEventListener;
           var origRemove = EventTarget.prototype.removeEventListener;
           EventTarget.prototype.addEventListener = function(type, listener, options) {
-            if (type === 'change' && this instanceof HTMLInputElement && typeof listener === 'function') {
-              var wrapped = listenerMap.get(listener);
-              if (!wrapped) {
-                wrapped = function(ev) {
-                  var inp = this;
-                  if (!inp || inp.type !== 'file' || inp.__heBypass) {
+            if (this instanceof HTMLInputElement && typeof listener === 'function') {
+              if (type === 'change') {
+                if (this.type === 'file') {
+                  window.__geminiLastFileInput = this;
+                }
+                var wrapped = listenerMap.get(listener);
+                if (!wrapped) {
+                  wrapped = function(ev) {
+                    var inp = this;
+                    if (!inp || inp.type !== 'file' || inp.__heBypass) {
+                      return listener.call(this, ev);
+                    }
+                    if (runWithNormalizedFiles(inp, function() {
+                      inp.dispatchEvent(new Event('change', { bubbles: true }));
+                    })) {
+                      if (ev && typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+                      return;
+                    }
                     return listener.call(this, ev);
-                  }
-                  if (runWithNormalizedFiles(inp, function() {
-                    inp.dispatchEvent(new Event('change', { bubbles: true }));
-                  })) {
-                    if (ev && typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
-                    return;
-                  }
-                  return listener.call(this, ev);
-                };
-                listenerMap.set(listener, wrapped);
+                  };
+                  listenerMap.set(listener, wrapped);
+                }
+                return origAdd.call(this, type, wrapped, options);
               }
-              return origAdd.call(this, type, wrapped, options);
+              if (type === 'cancel') {
+                var wrappedCancel = cancelMap.get(listener);
+                if (!wrappedCancel) {
+                  wrappedCancel = function(ev) {
+                    if (window.__geminiCameraHijack) {
+                      if (ev && typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+                      return;
+                    }
+                    return listener.call(this, ev);
+                  };
+                  cancelMap.set(listener, wrappedCancel);
+                }
+                return origAdd.call(this, type, wrappedCancel, options);
+              }
             }
             return origAdd.call(this, type, listener, options);
           };
           EventTarget.prototype.removeEventListener = function(type, listener, options) {
-            if (type === 'change' && this instanceof HTMLInputElement && typeof listener === 'function') {
-              var wrapped = listenerMap.get(listener);
-              if (wrapped) return origRemove.call(this, type, wrapped, options);
+            if (this instanceof HTMLInputElement && typeof listener === 'function') {
+              if (type === 'change') {
+                var wrapped = listenerMap.get(listener);
+                if (wrapped) return origRemove.call(this, type, wrapped, options);
+              } else if (type === 'cancel') {
+                var wrappedCancel = cancelMap.get(listener);
+                if (wrappedCancel) return origRemove.call(this, type, wrappedCancel, options);
+              }
             }
             return origRemove.call(this, type, listener, options);
           };
         }
+
+        document.addEventListener('click', function(e) {
+          var t = e && e.target;
+          if (!t) return;
+          var fileInp = null;
+          if (t.tagName === 'INPUT' && t.type === 'file') {
+            fileInp = t;
+          } else if (t.closest) {
+            var lbl = t.closest('label');
+            if (lbl && lbl.control && lbl.control.tagName === 'INPUT' && lbl.control.type === 'file') {
+              fileInp = lbl.control;
+            }
+          }
+          if (fileInp) {
+            window.__geminiLastFileInput = fileInp;
+            if ((fileInp.hasAttribute('capture') || fileInp.capture) &&
+                window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nativeCamera) {
+              e.preventDefault();
+              e.stopImmediatePropagation();
+              window.webkit.messageHandlers.nativeCamera.postMessage('open');
+            }
+          }
+        }, true);
 
         document.addEventListener('change', function(e) {
           var input = e && e.target;
@@ -426,15 +481,18 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
           }
         }, true);
 
-        window.__geminiReceiveCameraPhoto = function(b64) {
+        window.__geminiReceiveNativeFile = function(b64, filename, mimeType) {
+          window.__geminiCameraHijack = false;
           try {
             var bin = atob(b64);
             var bytes = new Uint8Array(bin.length);
             for (var i = 0; i < bin.length; i++) {
               bytes[i] = bin.charCodeAt(i);
             }
-            var file = new File([bytes], 'camera-' + Date.now() + '.jpg', {
-              type: 'image/jpeg',
+            var safeName = filename || ('file-' + Date.now() + '.bin');
+            var safeMime = mimeType || 'application/octet-stream';
+            var file = new File([bytes], safeName, {
+              type: safeMime,
               lastModified: Date.now()
             });
             var dt = new DataTransfer();
@@ -451,21 +509,43 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
               return 'input';
             }
 
-            var composer = document.querySelector('[contenteditable="true"], textarea, .ql-editor');
-            if (composer && typeof ClipboardEvent !== 'undefined') {
+            var composer = document.querySelector('.ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], [contenteditable="true"], textarea');
+            if (composer) {
               composer.focus();
-              var pasteEv = new ClipboardEvent('paste', {
-                bubbles: true,
-                cancelable: true,
-                clipboardData: dt
-              });
-              composer.dispatchEvent(pasteEv);
+              if (typeof ClipboardEvent !== 'undefined') {
+                var pasteEv = new ClipboardEvent('paste', {
+                  bubbles: true,
+                  cancelable: true,
+                  clipboardData: dt
+                });
+                if (!pasteEv.clipboardData || !pasteEv.clipboardData.files || pasteEv.clipboardData.files.length === 0) {
+                  try { Object.defineProperty(pasteEv, 'clipboardData', { value: dt }); } catch (err) {}
+                }
+                composer.dispatchEvent(pasteEv);
+                if (pasteEv.defaultPrevented) return 'paste';
+              }
+              if (typeof DragEvent !== 'undefined') {
+                var dropEv = new DragEvent('drop', {
+                  bubbles: true,
+                  cancelable: true,
+                  dataTransfer: dt
+                });
+                if (!dropEv.dataTransfer || !dropEv.dataTransfer.files || dropEv.dataTransfer.files.length === 0) {
+                  try { Object.defineProperty(dropEv, 'dataTransfer', { value: dt }); } catch (err) {}
+                }
+                composer.dispatchEvent(dropEv);
+                return 'drop';
+              }
               return 'paste';
             }
             return 'none';
           } catch (e) {
             return 'error';
           }
+        };
+
+        window.__geminiReceiveCameraPhoto = function(b64) {
+          return window.__geminiReceiveNativeFile(b64, 'IMG_' + Date.now() + '.jpg', 'image/jpeg');
         };
       }
     })();
@@ -481,6 +561,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     }
 
     deinit {
+        NotificationCenter.default.removeObserver(self)
         progressObservation?.invalidate()
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "themeColor")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nativeCamera")
@@ -491,8 +572,16 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         view.backgroundColor = adaptiveGeminiBackground
         setupWebView()
         setupProgressBar()
+        setupQuickActionBar()
         setupQuickMenuGesture()
+        setupKeyboardObservers()
+        updateQuickActionBarAppearance()
         loadURL(geminiURL)
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        updateQuickActionBarAppearance()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -509,6 +598,14 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
     override func present(_ viewControllerToPresent: UIViewController, animated flag: Bool, completion: (() -> Void)? = nil) {
         if let picker = viewControllerToPresent as? UIImagePickerController, picker.sourceType == .camera {
+            if picker.delegate !== self {
+                webView.evaluateJavaScript("window.__geminiCameraHijack = true;", completionHandler: nil)
+                picker.delegate?.imagePickerControllerDidCancel?(picker)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    self?.presentNativeCamera()
+                }
+                return
+            }
             picker.modalPresentationStyle = .fullScreen
         }
         super.present(viewControllerToPresent, animated: flag, completion: completion)
@@ -569,6 +666,141 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         }
     }
 
+    // MARK: - Thanh nút nổi nhanh (Ảnh / Camera / Tệp / Menu / Thu gọn)
+
+    private func makeCircleButton(symbol: String, diameter: CGFloat, label: String, action: Selector) -> UIButton {
+        let btn = UIButton(type: .system)
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        let cfg = UIImage.SymbolConfiguration(pointSize: diameter > 36 ? 16 : 13, weight: .medium)
+        btn.setImage(UIImage(systemName: symbol, withConfiguration: cfg), for: .normal)
+        btn.accessibilityLabel = label
+        btn.layer.cornerRadius = diameter / 2.0
+        btn.layer.masksToBounds = false
+        btn.addTarget(self, action: action, for: .touchUpInside)
+        NSLayoutConstraint.activate([
+            btn.widthAnchor.constraint(equalToConstant: diameter),
+            btn.heightAnchor.constraint(equalToConstant: diameter)
+        ])
+        return btn
+    }
+
+    private func setupQuickActionBar() {
+        quickActionStack.translatesAutoresizingMaskIntoConstraints = false
+        quickActionStack.axis = .horizontal
+        quickActionStack.alignment = .center
+        quickActionStack.spacing = 10
+
+        let photoBtn = makeCircleButton(symbol: "photo", diameter: 40, label: "Chọn ảnh", action: #selector(handleQuickPhotoTap))
+        let camBtn = makeCircleButton(symbol: "camera", diameter: 40, label: "Chụp ảnh", action: #selector(handleQuickCameraTap))
+        let fileBtn = makeCircleButton(symbol: "doc", diameter: 40, label: "Chọn tệp", action: #selector(handleQuickFileTap))
+        let menuBtn = makeCircleButton(symbol: "ellipsis", diameter: 40, label: "Menu", action: #selector(openMenu))
+        quickActionButtons = [photoBtn, camBtn, fileBtn, menuBtn]
+
+        let toggleCfg = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        quickActionToggleButton.translatesAutoresizingMaskIntoConstraints = false
+        quickActionToggleButton.setImage(UIImage(systemName: "xmark", withConfiguration: toggleCfg), for: .normal)
+        quickActionToggleButton.accessibilityLabel = "Thu gọn thanh nhanh"
+        quickActionToggleButton.layer.cornerRadius = 17
+        quickActionToggleButton.layer.masksToBounds = false
+        quickActionToggleButton.addTarget(self, action: #selector(toggleQuickActionBar), for: .touchUpInside)
+        NSLayoutConstraint.activate([
+            quickActionToggleButton.widthAnchor.constraint(equalToConstant: 34),
+            quickActionToggleButton.heightAnchor.constraint(equalToConstant: 34)
+        ])
+
+        for btn in quickActionButtons {
+            quickActionStack.addArrangedSubview(btn)
+        }
+        quickActionStack.addArrangedSubview(quickActionToggleButton)
+
+        view.addSubview(quickActionStack)
+        NSLayoutConstraint.activate([
+            quickActionStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            quickActionStack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -128)
+        ])
+    }
+
+    @objc private func toggleQuickActionBar() {
+        isQuickBarExpanded.toggle()
+        let toggleCfg = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        let sym = isQuickBarExpanded ? "xmark" : "plus"
+        quickActionToggleButton.setImage(UIImage(systemName: sym, withConfiguration: toggleCfg), for: .normal)
+        quickActionToggleButton.accessibilityLabel = isQuickBarExpanded ? "Thu gọn thanh nhanh" : "Mở rộng thanh nhanh"
+
+        UIView.animate(withDuration: 0.2, animations: {
+            for btn in self.quickActionButtons {
+                btn.isHidden = !self.isQuickBarExpanded
+                btn.alpha = self.isQuickBarExpanded ? 1.0 : 0.0
+            }
+            self.quickActionStack.layoutIfNeeded()
+        })
+    }
+
+    private func updateQuickActionBarAppearance() {
+        let dark = isDarkBackground ?? (traitCollection.userInterfaceStyle == .dark)
+        let bgColor = dark ? UIColor(red: 36/255, green: 37/255, blue: 40/255, alpha: 0.95) : UIColor.white
+        let tintColor = dark
+            ? UIColor(red: 227/255, green: 227/255, blue: 227/255, alpha: 1.0)
+            : UIColor(red: 32/255, green: 33/255, blue: 36/255, alpha: 1.0)
+
+        for btn in quickActionButtons + [quickActionToggleButton] {
+            btn.backgroundColor = bgColor
+            btn.tintColor = tintColor
+            if dark {
+                btn.layer.borderColor = UIColor(white: 1.0, alpha: 0.14).cgColor
+                btn.layer.borderWidth = 0.75
+                btn.layer.shadowOpacity = 0.0
+            } else {
+                btn.layer.borderWidth = 0.0
+                btn.layer.shadowColor = UIColor.black.cgColor
+                btn.layer.shadowOpacity = 0.14
+                btn.layer.shadowRadius = 6
+                btn.layer.shadowOffset = CGSize(width: 0, height: 2)
+            }
+        }
+    }
+
+    private func setupKeyboardObservers() {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleKeyboardWillShow),
+            name: UIResponder.keyboardWillShowNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleKeyboardWillHide),
+            name: UIResponder.keyboardWillHideNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleKeyboardWillShow() {
+        quickActionStack.isUserInteractionEnabled = false
+        UIView.animate(withDuration: 0.2) {
+            self.quickActionStack.alpha = 0.0
+        }
+    }
+
+    @objc private func handleKeyboardWillHide() {
+        quickActionStack.isUserInteractionEnabled = true
+        UIView.animate(withDuration: 0.2) {
+            self.quickActionStack.alpha = 1.0
+        }
+    }
+
+    @objc private func handleQuickPhotoTap() {
+        presentNativePhotoLibrary()
+    }
+
+    @objc private func handleQuickCameraTap() {
+        presentNativeCamera()
+    }
+
+    @objc private func handleQuickFileTap() {
+        presentNativeDocumentPicker()
+    }
+
     // Chạm 2 ngón tay 2 lần để mở menu ẩn
     private func setupQuickMenuGesture() {
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(openMenu))
@@ -605,7 +837,86 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
                 self.view.backgroundColor = parsed.color
                 self.isDarkBackground = parsed.isDark
                 self.setNeedsStatusBarAppearanceUpdate()
+                self.updateQuickActionBarAppearance()
             }
+        }
+    }
+
+    private func sendNativeFileToWeb(data: Data, filename: String, mimeType: String) {
+        let b64 = data.base64EncodedString()
+        DispatchQueue.main.async { [weak self] in
+            self?.webView.callAsyncJavaScript(
+                "return window.__geminiReceiveNativeFile ? window.__geminiReceiveNativeFile(b64, name, mime) : 'missing';",
+                arguments: ["b64": b64, "name": filename, "mime": mimeType],
+                in: nil,
+                in: .page,
+                completionHandler: nil
+            )
+        }
+    }
+
+    private func presentNativePhotoLibrary() {
+        guard presentedViewController == nil else { return }
+        var config = PHPickerConfiguration()
+        config.filter = .images
+        config.selectionLimit = 1
+        let picker = PHPickerViewController(configuration: config)
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        picker.dismiss(animated: true)
+        guard let provider = results.first?.itemProvider, provider.canLoadObject(ofClass: UIImage.self) else { return }
+        provider.loadObject(ofClass: UIImage.self) { [weak self] object, _ in
+            guard let self = self, let image = object as? UIImage else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let data = self.prepareJPEGData(from: image, maxDimension: 1600) else { return }
+                let fname = "IMG_\(Int(Date().timeIntervalSince1970 * 1000)).jpg"
+                self.sendNativeFileToWeb(data: data, filename: fname, mimeType: "image/jpeg")
+            }
+        }
+    }
+
+    private func presentNativeDocumentPicker() {
+        guard presentedViewController == nil else { return }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard let url = urls.first else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessed { url.stopAccessingSecurityScopedResource() }
+            }
+            let maxBytes = 15 * 1024 * 1024
+            if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, fileSize > maxBytes {
+                DispatchQueue.main.async {
+                    guard self.presentedViewController == nil else { return }
+                    let alert = UIAlertController(title: "Tệp quá lớn", message: "Vui lòng chọn tệp nhỏ hơn 15 MB.", preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "OK", style: .default))
+                    self.present(alert, animated: true)
+                }
+                return
+            }
+            guard let data = try? Data(contentsOf: url) else { return }
+            if data.count > maxBytes {
+                DispatchQueue.main.async {
+                    guard self.presentedViewController == nil else { return }
+                    let alert = UIAlertController(title: "Tệp quá lớn", message: "Vui lòng chọn tệp nhỏ hơn 15 MB.", preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "OK", style: .default))
+                    self.present(alert, animated: true)
+                }
+                return
+            }
+            let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+            let fname = url.lastPathComponent.isEmpty ? "file-\(Int(Date().timeIntervalSince1970 * 1000))" : url.lastPathComponent
+            self.sendNativeFileToWeb(data: data, filename: fname, mimeType: mime)
         }
     }
 
@@ -638,7 +949,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         let normalized = renderer.image { _ in
             image.draw(in: CGRect(origin: .zero, size: targetSize))
         }
-        return normalized.jpegData(compressionQuality: 0.88)
+        return normalized.jpegData(compressionQuality: 0.85)
     }
 
     func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
@@ -646,17 +957,17 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         picker.dismiss(animated: true) { [weak self] in
             guard let self = self, let image = picked else { return }
             DispatchQueue.global(qos: .userInitiated).async {
-                guard let data = self.prepareJPEGData(from: image, maxDimension: 2048) else { return }
-                let b64 = data.base64EncodedString()
-                DispatchQueue.main.async {
-                    self.webView.evaluateJavaScript("window.__geminiReceiveCameraPhoto('\(b64)')", completionHandler: nil)
-                }
+                guard let data = self.prepareJPEGData(from: image, maxDimension: 1600) else { return }
+                let fname = "IMG_\(Int(Date().timeIntervalSince1970 * 1000)).jpg"
+                self.sendNativeFileToWeb(data: data, filename: fname, mimeType: "image/jpeg")
             }
         }
     }
 
     func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
-        picker.dismiss(animated: true)
+        picker.dismiss(animated: true) { [weak self] in
+            self?.webView.evaluateJavaScript("window.__geminiCameraHijack = false;", completionHandler: nil)
+        }
     }
 
     private func parseRGB(_ text: String) -> (color: UIColor, isDark: Bool)? {
